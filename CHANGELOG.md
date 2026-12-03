@@ -5,6 +5,29 @@ The project follows [Semantic Versioning](https://semver.org/) and stays in
 `0.x` while the workflow stabilizes — skills are still `needs-validation`, and
 the full visual-baseline pass is the gate to `1.0.0`.
 
+## v0.24.1 — 2026-12-03
+
+**Why update.** The pinned line moves from GraphCompose 2.5.0 to **2.5.4**, the
+current release, so an agent answers from the same API the library you build
+against ships. Nothing callable changed between the two, nothing in your
+workspace needs migrating, and no artifact is rewritten. Pin it the same way:
+
+```text
+/plugin marketplace add DemchaAV/graphcompose-ai-flow@graphcompose-flow--v0.24.1
+/plugin install graphcompose-flow@graphcompose
+```
+
+Run `npm run setup` inside the new plugin directory once, as after every update.
+
+**GraphCompose 2.5.4.** The 2.5 knowledge pack is re-imported from the v2.5.4
+release bundle, checksum verified against the `.sha256` beside it (GraphCompose
+commit 42fac08b). The public surfaces change only their version stamps;
+`excluded.json` gains two `@Internal` render-pptx members. 2.5.4 itself changes
+layout, not API — a block that cannot break is now checked against the page it
+lands on, and with per-page margins a document that 2.5.3 placed past the foot
+of a page can now throw `AtomicNodeTooLargeException`. See the GraphCompose
+v2.5.4 release notes before you move a project with per-page margins.
+
 ## v0.24.0 — 2026-11-16
 
 **Why update.** This is the first release since 0.23.0 that you can install

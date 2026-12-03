@@ -27,7 +27,7 @@ https://github.com/user-attachments/assets/881eebc2-779f-4518-bc61-4dcbef6022c3
 ### Claude Code
 
 ```text
-/plugin marketplace add DemchaAV/graphcompose-ai-flow@graphcompose-flow--v0.24.0
+/plugin marketplace add DemchaAV/graphcompose-ai-flow@graphcompose-flow--v0.24.1
 /plugin install graphcompose-flow@graphcompose
 ```
 
@@ -56,7 +56,7 @@ troubleshooting: [`docs/plugin-installation.md`](docs/plugin-installation.md).
 ### Codex
 
 ```bash
-git clone --branch v0.24.0 https://github.com/DemchaAV/graphcompose-ai-flow
+git clone --branch v0.24.1 https://github.com/DemchaAV/graphcompose-ai-flow
 cd graphcompose-ai-flow
 npm run setup
 node adapters/codex/install.mjs
@@ -77,7 +77,7 @@ you say yes. See [`adapters/agensi/README.md`](adapters/agensi/README.md).
 ### Gemini CLI
 
 ```bash
-git clone --branch v0.24.0 https://github.com/DemchaAV/graphcompose-ai-flow
+git clone --branch v0.24.1 https://github.com/DemchaAV/graphcompose-ai-flow
 cd graphcompose-ai-flow
 npm run setup
 node adapters/gemini/install.mjs

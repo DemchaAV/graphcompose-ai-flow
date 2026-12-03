@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
-  "bundle": "graph-compose-knowledge-2.5.0.zip",
-  "sha256": "9563b834b96040fc9f6669aa00e8eceb4376961b1f1f5e8e37dba6b4cadf22ce",
-  "graphComposeVersion": "2.5.0",
+  "bundle": "graph-compose-knowledge-2.5.4.zip",
+  "sha256": "810646ba0574cfa0c85929b285941aef824920bb72ea190be71c8d0cbb2bbc65",
+  "graphComposeVersion": "2.5.4",
   "generator": "knowledge/tools/api-surface/extract-api.mjs",
   "generatorVersion": "2.0.0",
-  "sourceCommit": "a18e4ac9cf86abc71047607f7d13f994e9eedc4e",
+  "sourceCommit": "42fac08bf54e573aef94aa4d3395d1d333efd14e",
   "sourceDirty": false,
   "files": [
     "manifest.json",
