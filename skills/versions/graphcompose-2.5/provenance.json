@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
   "note": "Provenance for one extraction run. Never committed: a tracked file cannot hold the SHA of the commit it belongs to, and class digests are not reproducible across machines, so neither belongs in a gate.",
-  "version": "2.5.0",
+  "version": "2.5.4",
   "mode": "reactor",
   "generator": "knowledge/tools/api-surface/extract-api.mjs",
   "generatorVersion": "2.0.0",
-  "generatedAt": "2026-11-11T11:15:31.640Z",
+  "generatedAt": "2026-12-03T01:12:51.222Z",
   "git": {
-    "commit": "a18e4ac9cf86abc71047607f7d13f994e9eedc4e",
+    "commit": "42fac08bf54e573aef94aa4d3395d1d333efd14e",
     "branch": "HEAD",
     "dirty": false
   },
@@ -15,27 +15,27 @@
     {
       "artifact": "graph-compose-core",
       "source": "core/target/classes",
-      "sha256": "f98e6d84bb846d475cbd219c5c93f7e737b1b928374deeb01f21b8c6ddd65f91"
+      "sha256": "7745985e46093cf711971931d10280fc6bce1afff04a06892d9ffa74587a599c"
     },
     {
       "artifact": "graph-compose-templates",
       "source": "templates/target/classes",
-      "sha256": "3b4ed7ba311f0010810b1b9fdc6c9905bf35613493b63bf4d7857f4ef09c71ee"
+      "sha256": "7b7c5beff3c4103e9d32d6d665baeb2e3d25240499d381227a8c7dd8ee5edff2"
     },
     {
       "artifact": "graph-compose-render-pdf",
       "source": "render-pdf/target/classes",
-      "sha256": "cbd4c9f14439c14eb89cc99b1717242884b460877fe6f5b086af3968f9afded3"
+      "sha256": "aec457f7b58542e7bed6423d8a3ea92cbbf22893d1e3930ed95b884bd597ce06"
     },
     {
       "artifact": "graph-compose-render-docx",
       "source": "render-docx/target/classes",
-      "sha256": "f89cedcdcd93573cd5ee3ce5e9b4d7436e9b172a1e747aedb18da40240021280"
+      "sha256": "4515bc7dd1ec5579f397ca68322aede69d36c9edc5d4989c64bd27a44103e90b"
     },
     {
       "artifact": "graph-compose-render-pptx",
       "source": "render-pptx/target/classes",
-      "sha256": "19e1672c416ecdf5251cc84404dcf9bd244264480675512b02f2ecd0822f0cec"
+      "sha256": "ee0bada87ba071bfa5371120bad9261e4b488078b8445a7aea152ba11b60721f"
     },
     {
       "artifact": "graph-compose-testing",
