@@ -5,8 +5,10 @@ import { runInit } from '../../src/commands/init.js';
 import { runNewRevision } from '../../src/commands/newRevision.js';
 import { runApprove } from '../../src/commands/approve.js';
 import { runFail } from '../../src/commands/fail.js';
+import { runReject } from '../../src/commands/reject.js';
 import { loadProject } from '../../src/projectStore.js';
-import { loadRevision } from '../../src/revisionStore.js';
+import { loadRevision, saveRevision } from '../../src/revisionStore.js';
+import { InvalidTransitionError } from '../../src/transitions.js';
 
 let cwdBackup: string;
 let root: string;
@@ -121,4 +123,43 @@ describe('fail', () => {
     expect(failed.artifacts).toEqual(before.artifacts);
     expect(failed.pendingArtifacts).toEqual(before.pendingArtifacts);
   });
+
+  it.each(['REJECTED', 'SUPERSEDED', 'FAILED', 'REVERTED'] as const)(
+    'refuses to fail a terminal %s revision and leaves on-disk state untouched',
+    async (status) => {
+      let targetId: string;
+      if (status === 'REJECTED') {
+        const rev = await runNewRevision(projectRoot, 'draft');
+        await runReject(projectRoot, rev.id);
+        targetId = rev.id;
+      } else if (status === 'SUPERSEDED') {
+        const first = await runNewRevision(projectRoot, 'first');
+        await runApprove(projectRoot, first.id);
+        const second = await runNewRevision(projectRoot, 'second');
+        await runApprove(projectRoot, second.id);
+        targetId = first.id;
+      } else if (status === 'FAILED') {
+        const rev = await runNewRevision(projectRoot, 'draft');
+        await runFail(projectRoot, rev.id, 'already broke');
+        targetId = rev.id;
+      } else {
+        const rev = await runNewRevision(projectRoot, 'draft');
+        await saveRevision(projectRoot, { ...rev, status: 'REVERTED' });
+        targetId = rev.id;
+      }
+
+      const revBefore = await loadRevision(projectRoot, targetId);
+      const projBefore = await loadProject(projectRoot);
+
+      await expect(runFail(projectRoot, targetId, 'late failure')).rejects.toThrow(
+        InvalidTransitionError,
+      );
+      await expect(runFail(projectRoot, targetId, 'late failure')).rejects.toThrow(
+        new RegExp(`${status} -> FAILED`),
+      );
+
+      expect(await loadRevision(projectRoot, targetId)).toEqual(revBefore);
+      expect(await loadProject(projectRoot)).toEqual(projBefore);
+    },
+  );
 });

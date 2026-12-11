@@ -4,8 +4,8 @@
  * compile/render/validation breaks but the revision's artifacts must be
  * preserved for forensics (plan section 10.4).
  *
- * Refuses to fail an already-APPROVED revision: that path goes through
- * undo or revert-approved, not fail.
+ * Refuses to fail an APPROVED revision (that path goes through undo or
+ * revert-approved, not fail) or any other non-DRAFT revision.
  *
  * Every FAILED revision carries a `failure` record, because
  * schemas/revision.schema.json requires one as soon as status is FAILED.
@@ -16,6 +16,7 @@
 
 import { loadProject, saveProject, touchProject } from '../projectStore.js';
 import { loadRevision, saveRevision } from '../revisionStore.js';
+import { assertTransition } from '../transitions.js';
 import {
   FAILURE_CATEGORIES,
   FAILURE_STAGES,
@@ -58,11 +59,13 @@ export async function runFail(
     );
   }
   const target = await loadRevision(projectRoot, targetId);
-  if (target.status === 'APPROVED') {
-    throw new Error(
-      `revision ${targetId} is APPROVED. Use undo or revert-approved to roll back; fail is for compile/render breakage only.`,
-    );
-  }
+  assertTransition(target, 'FAILED', 'fail', {
+    allowedFrom: ['DRAFT'],
+    hint:
+      target.status === 'APPROVED'
+        ? 'Use undo or revert-approved to roll back; fail is for compile/render breakage only.'
+        : 'Only DRAFT revisions can be marked FAILED.',
+  });
 
   const summaryNote = options.reason ?? reason;
   const failure = buildFailure(summaryNote, options);
