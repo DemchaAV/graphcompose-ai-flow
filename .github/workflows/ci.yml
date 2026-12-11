@@ -2,9 +2,9 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'audit/**']
   pull_request:
-    branches: [main]
+    branches: [main, 'audit/**']
   workflow_dispatch:
   schedule:
     # A pack goes stale when GraphCompose publishes, which produces no push here.
