@@ -134,7 +134,15 @@ decides how big each icon renders.
    "explicit"`.
 
 SVGs are downloaded from `api.iconify.design/<prefix>/<name>.svg` with
-the requested `height` and `color`.
+the requested `color` (and `height` on the PNG fallback). Every Iconify
+HTTP request uses a fresh per-attempt `AbortSignal.timeout` (default
+`15000` ms, configurable via `GRAPHCOMPOSE_HTTP_TIMEOUT_MS`) and bounded
+exponential backoff retries (default `3` attempts, configurable via
+`GRAPHCOMPOSE_HTTP_MAX_ATTEMPTS`; base/max delay via
+`GRAPHCOMPOSE_HTTP_BASE_DELAY_MS` / `GRAPHCOMPOSE_HTTP_MAX_DELAY_MS`).
+Transient network/timeout failures, HTTP `429` (honoring bounded
+`Retry-After`), and HTTP `5xx` are retried; non-429 `4xx` responses fail
+fast without retrying.
 
 ## Icon download cache (perf)
 
@@ -144,12 +152,25 @@ cache keyed on `sha256(prefix, name, size, color)`. The four-tuple
 is what determines the bytes Iconify returns, so same key = same
 icon = the HTTP roundtrip is skipped on the second-and-after runs.
 
+The default cache root is resolved dynamically outside the install tree
+(never under `tools/asset-resolver/.cache/`, so read-only plugin
+installs work without failing on write):
+
+1. `GRAPHCOMPOSE_CACHE_DIR` → `<dir>/icons`
+2. `PLUGIN_DATA` → `<dir>/cache/icons`
+3. `CLAUDE_PLUGIN_DATA` → `<dir>/cache/icons`
+4. Fallback → `~/.cache/graphcompose-flow/icons`
+
 Cache layout:
 
 ```text
-tools/asset-resolver/.cache/icons/<sha256>.svg   (key: prefix, name, colour)
-tools/asset-resolver/.cache/icons/<sha256>.png   (key: prefix, name, colour, size)
+<cache-root>/<sha256>.svg   (key: prefix, name, colour)
+<cache-root>/<sha256>.png   (key: prefix, name, colour, size)
 ```
+
+Cache writes go through a unique per-write temporary file beside the
+target, retry transient Windows `EPERM`/`EBUSY` renames, and clean up
+the temporary file on error.
 
 The cache is fully transparent to the CLI: the existing
 `asset-resolver` entry point still produces an identical
@@ -162,9 +183,8 @@ log:
 [asset-resolver] cache MISS mdi:email -> a4f0b91ce... (downloading)
 ```
 
-Cache lifetime: per-machine, regenerable. Gitignored under
-`tools/asset-resolver/.cache/`. CI rebuilds on first run of a fresh
-runner.
+Cache lifetime: per-machine, regenerable, stored outside the repository
+and plugin install tree. CI rebuilds on first run of a fresh runner.
 
 Effect: on a typical revision chain (`cv-reference` has 8 revisions
 each requesting ~9 icons), the 1st revision downloads 9 icons and
