@@ -499,3 +499,52 @@ test("the json payload survives the exit code that reports the verdict", () => {
   assert.equal(parsed.geometry.candidates.length, 3, "the payload was cut short");
   assert.ok(parsed.geometry.question.endsWith("?"));
 });
+
+test("invalid --project, control-char --file, and invalid --dpi/--pages exit 2 cleanly", () => {
+  const ws = workspace("bad-inputs");
+  const validFile = writePng(path.join(ws.host, "ok.png"));
+
+  const badProj = spawnSync(
+    process.execPath,
+    [CLI, "--root", ws.root, "--project", "../escape", "--file", validFile],
+    { encoding: "utf8" },
+  );
+  assert.equal(badProj.status, 2);
+  assert.match(badProj.stderr, /invalid --project/i);
+
+  const badFile = spawnSync(
+    process.execPath,
+    [CLI, "--root", ws.root, "--project", "demo", "--file", "bad\nfile.png"],
+    { encoding: "utf8" },
+  );
+  assert.equal(badFile.status, 2);
+  assert.match(badFile.stderr, /invalid --file/i);
+
+  const badDpi = spawnSync(
+    process.execPath,
+    [CLI, "--root", ws.root, "--project", "demo", "--file", validFile, "--dpi", "notanumber"],
+    { encoding: "utf8" },
+  );
+  assert.equal(badDpi.status, 2);
+  assert.match(badDpi.stderr, /invalid --dpi "notanumber"/i);
+});
+
+test("convertRaster runs MAGICK_BINARY with shell:false so filenames with & never inject commands", () => {
+  const ws = workspace("magick-injection");
+  const sentinel = path.join(ws.host, "injected.txt");
+  // A .jpg filename containing cmd.exe metacharacters. Even with a missing
+  // MAGICK_BINARY, shell:false must never interpret `& echo`.
+  const trickyName = path.join(ws.host, "a & echo injected.jpg");
+  fs.writeFileSync(trickyName, "not-a-real-jpg", "utf8");
+
+  const spawned = spawnSync(
+    process.execPath,
+    [CLI, "--root", ws.root, "--project", "demo", "--file", trickyName],
+    {
+      encoding: "utf8",
+      env: { ...process.env, MAGICK_BINARY: `nonexistent-magick & echo pwned > ${sentinel}` },
+    },
+  );
+  assert.equal(spawned.status, 4);
+  assert.equal(fs.existsSync(sentinel), false, "cmd.exe executed injected shell command");
+});

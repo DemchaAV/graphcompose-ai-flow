@@ -1263,3 +1263,23 @@ test("a container on a page nobody imported is left unmeasured, and said so", ()
   assert.equal(named(parsed, "fill claims measured").ok, true);
   assert.match(named(parsed, "fill claims measured").detail, /not sampled: page 2/);
 });
+
+test("invalid --revision and tampered currentDraftRevisionId exit 2", () => {
+  const { root } = workspace("bad-revision");
+  for (const bad of ["../escape", "revision-001/..", "revision-abc", "revision-001&calc"]) {
+    const run = spawnSync(
+      process.execPath,
+      [CLI, "--project", "demo", "--root", root, "--revision", bad],
+      { encoding: "utf8" },
+    );
+    assert.equal(run.status, 2, `expected exit 2 for --revision ${bad}`);
+    assert.match(run.stderr, /invalid --revision/i);
+  }
+
+  const { root: tamperedRoot } = workspace("tampered-draft", {
+    project: { currentDraftRevisionId: "../escape" },
+  });
+  const tampered = check(tamperedRoot);
+  assert.equal(tampered.status, 2);
+  assert.match(tampered.out, /invalid currentDraftRevisionId/i);
+});

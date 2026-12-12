@@ -14,9 +14,15 @@
  */
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { selectBuild } from "../lib/probe-build.mjs";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const PROBE_CLI = path.join(repoRoot, "scripts", "probe.mjs");
 
 const LINES = ["2.2", "1.9"];
 
@@ -70,4 +76,28 @@ test("a line with no diagnostics project is still named, not silently swapped", 
   // rather than quietly measuring 2.2.
   assert.equal(chosen.line, "3.0");
   assert.equal(chosen.build.version, "3.0.0");
+});
+
+test("probe.mjs rejects malicious --build and --version values before spawning Maven", () => {
+  for (const badBuild of [
+    "2.2.1&calc",
+    "2.2.1 -Dexec.executable=calc",
+    "-Dfoo=bar",
+    "../2.2.1",
+    "2.2.1|whoami",
+  ]) {
+    const res = spawnSync(process.execPath, [PROBE_CLI, "--list", "--build", badBuild], {
+      encoding: "utf8",
+    });
+    assert.equal(res.status, 2, `expected exit 2 for --build ${badBuild}; got ${res.status}: ${res.stderr}`);
+    assert.match(res.stderr, /invalid --build/i);
+  }
+
+  for (const badLine of ["../2.2", "2.2&calc", "2.2.1", "abc"]) {
+    const res = spawnSync(process.execPath, [PROBE_CLI, "--list", "--version", badLine], {
+      encoding: "utf8",
+    });
+    assert.equal(res.status, 2, `expected exit 2 for --version ${badLine}; got ${res.status}: ${res.stderr}`);
+    assert.match(res.stderr, /invalid --version/i);
+  }
 });

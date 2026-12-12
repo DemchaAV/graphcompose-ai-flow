@@ -37,6 +37,7 @@ import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
 
 import { isBuildStale } from "./lib/build-freshness.mjs";
+import { spawnToolSync } from "./lib/input-validation.mjs";
 import { packLayout } from "./lib/pack-surface.mjs";
 import { installHint } from "./lib/install-hints.mjs";
 
@@ -158,6 +159,11 @@ const BUILT_TOOLS = Object.freeze(["revisionManager", "visualDiff", "previewRend
 const REBUILD_COMMAND = Object.freeze({
   revisionManager: "npm run build --prefix tools/revision-manager",
   visualDiff: "npm run build --prefix tools/visual-diff",
+});
+
+const REBUILD_SPEC = Object.freeze({
+  revisionManager: { command: "npm", args: ["run", "build", "--prefix", "tools/revision-manager"] },
+  visualDiff: { command: "npm", args: ["run", "build", "--prefix", "tools/visual-diff"] },
 });
 
 /** The three that have to already be on the machine; no setup step installs them. */
@@ -796,7 +802,7 @@ function describeTools() {
         (fs.existsSync(process.env.MAGICK_BINARY) || onPath(process.env.MAGICK_BINARY, ["-version"]))) ||
       ["magick", "convert"].some((name) => onPath(name, ["-version"])),
     java: onPath("java", ["-version"]),
-    maven: onPath(process.platform === "win32" ? "mvn.cmd" : "mvn", ["-v"]),
+    maven: onPath("mvn", ["-v"]),
   };
 
   // The two halves are not interchangeable, and the difference is the whole
@@ -973,17 +979,15 @@ function rebuildStaleTools(stale) {
   const rebuilt = [];
   for (const name of stale) {
     const command = REBUILD_COMMAND[name];
-    if (!command) continue;
+    const spec = REBUILD_SPEC[name];
+    if (!command || !spec) continue;
     if (args.text) process.stderr.write(`[preflight] ${name} is behind its sources — ${command}\n`);
-    // Single command string + shell:true: `npm` on Windows is a shim, and the
-    // args+shell form trips Node's DEP0190. Nothing here comes from user input.
-    const done = spawnSync(command, {
+    const done = spawnToolSync(spec.command, spec.args, {
       cwd: repoRoot,
-      shell: true,
       // Same rule as setup: a build log never lands on stdout, which is JSON.
       stdio: ["ignore", 2, 2],
     });
-    if (done.status === 0) rebuilt.push(name);
+    if (!done.error && done.status === 0) rebuilt.push(name);
   }
   return rebuilt;
 }
@@ -1180,12 +1184,11 @@ function compareSemver(a, b) {
 
 function onPath(command, probeArgs) {
   try {
-    const run = spawnSync(command, probeArgs, {
+    const run = spawnToolSync(command, probeArgs, {
       encoding: "utf8",
-      shell: process.platform === "win32",
       timeout: 15_000,
     });
-    return run.status === 0;
+    return !run.error && run.status === 0;
   } catch {
     return false;
   }

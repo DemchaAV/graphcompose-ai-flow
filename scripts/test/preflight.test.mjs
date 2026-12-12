@@ -746,3 +746,16 @@ test("a matched pair offers no runtime switch at all", () => {
     "a healthy tree was told to run from somewhere else",
   );
 });
+
+test("a MAGICK_BINARY containing shell metacharacters does not execute injected commands", () => {
+  const { host } = scenario({}, "magick-safe");
+  const sentinel = path.join(host, "pwned.txt");
+  const evilEnv = {
+    ...ISOLATED_ENV,
+    MAGICK_BINARY: `nonexistent-magick & echo pwned > ${sentinel}`,
+  };
+  const { parsed } = run(["--project-dir", host, "--project", "demo", "--no-setup"], evilEnv);
+
+  assert.ok(parsed, "preflight did not return JSON");
+  assert.equal(fs.existsSync(sentinel), false, "onPath executed shell metacharacters from MAGICK_BINARY");
+});

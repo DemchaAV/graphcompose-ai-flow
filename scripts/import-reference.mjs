@@ -45,8 +45,13 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
 
+import {
+  InputValidationError,
+  spawnToolSync,
+  validateProjectId,
+  validateSafePath,
+} from "./lib/input-validation.mjs";
 import {
   describeWorkspaceLine,
   installRoot,
@@ -74,15 +79,15 @@ function usage(code = 0) {
 }
 
 function parseArgs(argv) {
-  const out = { project: null, file: null, pages: null, dpi: DEFAULT_DPI, root: null, json: false };
+  const out = { project: null, file: null, pagesRaw: null, dpiRaw: null, pages: null, dpi: DEFAULT_DPI, root: null, json: false };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "--help" || a === "-h") usage(0);
     else if (a === "--json") out.json = true;
     else if (a === "--project" || a === "-p") out.project = argv[++i];
     else if (a === "--file" || a === "-f") out.file = argv[++i];
-    else if (a === "--pages") out.pages = Number(argv[++i]);
-    else if (a === "--dpi") out.dpi = Number(argv[++i]);
+    else if (a === "--pages") out.pagesRaw = argv[++i];
+    else if (a === "--dpi") out.dpiRaw = argv[++i];
     else if (a === "--root") out.root = argv[++i];
     else usage(2);
   }
@@ -121,7 +126,7 @@ function rasterisePdfPages(source, target, page, count, dpi) {
   if (!fs.existsSync(jar)) {
     fail(`preview-renderer.jar is missing — run npm run setup first (${jar})`, 4);
   }
-  const run = spawnSync(
+  const run = spawnToolSync(
     "java",
     [
       "-jar",
@@ -173,13 +178,15 @@ function pageFile(firstTarget, page) {
 }
 
 function convertRaster(source, target) {
-  const run =
-    process.platform === "win32"
-      ? spawnSync("cmd.exe", ["/d", "/s", "/c", MAGICK, source, target], { encoding: "utf8" })
-      : spawnSync(MAGICK, [source, target], { encoding: "utf8" });
-  return run.status === 0 && fs.existsSync(target)
+  let run;
+  try {
+    run = spawnToolSync(MAGICK, [source, target], { encoding: "utf8" });
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+  return !run.error && run.status === 0 && fs.existsSync(target)
     ? { ok: true }
-    : { ok: false, error: (run.stderr || run.stdout || `${MAGICK} failed`).trim() };
+    : { ok: false, error: (run.error?.message || run.stderr || run.stdout || `${MAGICK} failed`).trim() };
 }
 
 /**
@@ -200,7 +207,7 @@ function convertRaster(source, target) {
 function pdfPageCount(file) {
   const jar = path.join(repoRoot, "tools", "preview-renderer", "target", "preview-renderer.jar");
   if (fs.existsSync(jar)) {
-    const run = spawnSync("java", ["-jar", jar, "text", "--pdf", file], { encoding: "utf8" });
+    const run = spawnToolSync("java", ["-jar", jar, "text", "--pdf", file], { encoding: "utf8" });
     if (run.status === 0) {
       try {
         const reported = JSON.parse(run.stdout).pageCount;
@@ -223,6 +230,29 @@ function pdfPageCount(file) {
 
 const args = parseArgs(process.argv.slice(2));
 if (!args.project || !args.file) usage(2);
+
+try {
+  validateProjectId(args.project, "--project");
+  validateSafePath(args.file, { label: "--file" });
+  if (args.root !== null) validateSafePath(args.root, { label: "--root" });
+} catch (err) {
+  if (err instanceof InputValidationError) fail(err.message, 2);
+  throw err;
+}
+if (args.pagesRaw !== null) {
+  const parsedPages = Number(args.pagesRaw);
+  if (!Number.isInteger(parsedPages) || parsedPages <= 0) {
+    fail(`invalid --pages ${JSON.stringify(args.pagesRaw)} — expected a positive integer`, 2);
+  }
+  args.pages = parsedPages;
+}
+if (args.dpiRaw !== null) {
+  const parsedDpi = Number(args.dpiRaw);
+  if (!Number.isFinite(parsedDpi) || parsedDpi <= 0) {
+    fail(`invalid --dpi ${JSON.stringify(args.dpiRaw)} — expected a positive number`, 2);
+  }
+  args.dpi = parsedDpi;
+}
 
 const workspace = resolveWorkspace({ explicitRoot: args.root ?? null });
 const banner = describeWorkspaceLine(workspace);
