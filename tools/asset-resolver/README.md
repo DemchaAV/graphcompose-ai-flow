@@ -203,7 +203,7 @@ in the active `skills/versions/graphcompose-*` API surface pack (`api/authoring.
 for 2.3+ bundles, `api-surface.json` for 2.2), checking in order: explicit
 `--version` / `--skill-pack`, `GRAPHCOMPOSE_VERSION` / `GRAPHCOMPOSE_SKILL_PACK`,
 `resolved-version.json` above the revision directory, and finally the highest
-available 2.2+ pack (35 bundled Google Fonts in 2.2–2.5; pre-2.2 lines without
+available 2.2+ pack (35 bundled Google Fonts in 2.2–2.6; pre-2.2 lines without
 JSON API surfaces also fall back to the highest 2.2+ pack). When
 `skills/versions/` is unavailable, [google-fonts.mjs](./src/google-fonts.mjs)
 falls back to the frozen 35-family 2.2+ table.

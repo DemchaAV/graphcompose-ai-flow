@@ -206,7 +206,7 @@ test("loadBundledGoogleFamilies reads both 2.2 api-surface.json and 2.3+ api/aut
   assert.match(pack22.surfaceFile.replace(/\\/g, "/"), /graphcompose-2\.2\/api-surface\.json$/);
   assert.equal(Object.keys(pack22.families).length, 35);
 
-  for (const line of ["2.3", "2.4", "2.5"]) {
+  for (const line of ["2.3", "2.4", "2.5", "2.6"]) {
     const pack = loadBundledGoogleFamilies({ version: line, env: {} });
     assert.equal(pack.source, "pack");
     assert.equal(pack.packName, `graphcompose-${line}`);
@@ -415,7 +415,7 @@ test("asset-resolver CLI resolves 2.2+ bundled fonts using workspace resolved-ve
     assert.equal(manifest.fonts.accent.status, "manual_drop_required");
     assert.equal(manifest.fonts.accent.fontName, null);
     assert.equal(manifest.fonts.unbundled.status, "manual_drop_required");
-    // Proves CLI actually read the 2.2 pack via resolved-version.json rather than defaulting to 2.5.
+    // Proves CLI actually read the 2.2 pack via resolved-version.json rather than defaulting to the highest installed pack.
     assert.match(manifest.fonts.unbundled.notes, /GraphCompose 2\.2\.[0-9x]+ DefaultFonts/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
