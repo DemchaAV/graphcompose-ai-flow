@@ -10,6 +10,11 @@
  * `token` ensures two concurrent callers inside the same process still exclude
  * each other instead of mistaking a sibling call's lock for a stale self-lock,
  * and ensures `finally` releases the file only if we still own it.
+ *
+ * Stale-lock reclamation is serialized behind `<projectRoot>/.revision.lock.reclaim`
+ * so two waiters racing to clean up a dead or expired corrupt lock cannot
+ * interleave `readFile` + `unlink` and delete a fresh live lock acquired in
+ * between.
  */
 
 import { promises as fs } from 'node:fs';
@@ -22,6 +27,7 @@ const DEFAULT_LOCK_TIMEOUT_MS = 10_000;
 const DEFAULT_INITIAL_DELAY_MS = 15;
 const DEFAULT_MAX_DELAY_MS = 200;
 const DEFAULT_UNREADABLE_GRACE_MS = 200;
+const RECLAIM_LOCK_STALE_MS = 5_000;
 const MAX_IMMEDIATE_RECLAIMS = 3;
 const MAX_TRANSIENT_OPEN_ERRORS = 8;
 const RELEASE_RETRY_DELAYS_MS: readonly number[] = [10, 25, 50, 100, 200, 400];
@@ -38,6 +44,8 @@ export interface RevisionLockFsHooks {
   openExclusive?: (lockPath: string) => Promise<fs.FileHandle>;
   /** Override `fs.readFile(lockPath, 'utf8')` (for deterministic tests). */
   readFile?: (lockPath: string) => Promise<string>;
+  /** Override `fs.unlink(lockPath)` (for deterministic tests). */
+  unlink?: (lockPath: string) => Promise<void>;
 }
 
 export interface RevisionLockOptions {
@@ -147,7 +155,11 @@ async function tryAcquireLock(
   lockPath: string,
   token: string,
   openExclusiveFn: (p: string) => Promise<fs.FileHandle>,
+  readFileFn: (p: string) => Promise<string>,
+  unlinkFn: (p: string) => Promise<void>,
+  unreadableGraceMs: number,
 ): Promise<AcquireOutcome> {
+  const openedAt = Date.now();
   let fh: fs.FileHandle;
   try {
     fh = await openExclusiveFn(lockPath);
@@ -177,53 +189,113 @@ async function tryAcquireLock(
     if (!closed) {
       await fh.close().catch(() => undefined);
     }
-    // Only unlink if the file was not already taken over by another live holder.
+    // Only unlink if we can verify we still own the file. Never unlink when
+    // readFile fails (could be a transient sharing lock) or when another holder
+    // has already taken over after unreadableGraceMs.
     try {
-      const currentRaw = await fs.readFile(lockPath, 'utf8');
+      const currentRaw = await readFileFn(lockPath);
       const parsed = parseLockRecord(currentRaw);
-      if (!parsed || (parsed.token === token && parsed.pid === process.pid)) {
-        await fs.unlink(lockPath).catch(() => undefined);
+      const isOurs = parsed !== null && parsed.token === token && parsed.pid === process.pid;
+      const isOurFreshPartial =
+        parsed === null && !closed && Date.now() - openedAt < unreadableGraceMs;
+      if (isOurs || isOurFreshPartial) {
+        await unlinkFn(lockPath).catch(() => undefined);
       }
     } catch {
-      await fs.unlink(lockPath).catch(() => undefined);
+      // File already gone (ENOENT) or unreadable: leave unverified file intact.
     }
     throw err;
+  }
+}
+
+async function cleanupDeadReclaimLock(
+  reclaimLockPath: string,
+  readFileFn: (p: string) => Promise<string>,
+  unlinkFn: (p: string) => Promise<void>,
+  checkAlive: (pid: number) => boolean,
+): Promise<void> {
+  try {
+    const raw = await readFileFn(reclaimLockPath);
+    const parsed = parseLockRecord(raw);
+    if (parsed) {
+      if (!checkAlive(parsed.pid)) {
+        await unlinkFn(reclaimLockPath).catch(() => undefined);
+      }
+      return;
+    }
+    // Corrupt reclaim lock: only clean up if clearly abandoned well past write time.
+    const stat = await fs.stat(reclaimLockPath).catch(() => null);
+    if (stat && Date.now() - stat.mtimeMs >= RECLAIM_LOCK_STALE_MS) {
+      await unlinkFn(reclaimLockPath).catch(() => undefined);
+    }
+  } catch {
+    /* already gone or busy */
   }
 }
 
 async function reclaimStaleLock(
   lockPath: string,
   expectedRaw: string,
+  openExclusiveFn: (p: string) => Promise<fs.FileHandle>,
   readFileFn: (p: string) => Promise<string>,
+  unlinkFn: (p: string) => Promise<void>,
+  checkAlive: (pid: number) => boolean,
+  unreadableGraceMs: number,
 ): Promise<boolean> {
-  // Re-verify the exact lock content before unlinking so two waiters racing to
-  // clean up a dead or corrupt lock never unlink a fresh live lock written in
-  // between.
-  try {
-    const currentRaw = await readFileFn(lockPath);
-    if (currentRaw !== expectedRaw) return false;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | null)?.code;
-    return code === 'ENOENT';
+  // Serialize stale-lock reclamation behind `<lockPath>.reclaim` so two waiters
+  // racing to recover the same stale lock cannot interleave readFile + unlink
+  // and delete a fresh live lock acquired by the winner in between.
+  const reclaimLockPath = `${lockPath}.reclaim`;
+  const reclaimToken = randomBytes(12).toString('hex');
+  const outcome = await tryAcquireLock(
+    reclaimLockPath,
+    reclaimToken,
+    openExclusiveFn,
+    readFileFn,
+    unlinkFn,
+    unreadableGraceMs,
+  );
+  if (outcome.kind !== 'acquired') {
+    if (outcome.kind === 'exists') {
+      await cleanupDeadReclaimLock(reclaimLockPath, readFileFn, unlinkFn, checkAlive);
+    }
+    return false;
   }
+
   try {
-    await fs.unlink(lockPath);
-    return true;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | null)?.code;
-    return code === 'ENOENT';
+    try {
+      const currentRaw = await readFileFn(lockPath);
+      if (currentRaw !== expectedRaw) return false;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      return code === 'ENOENT';
+    }
+    try {
+      await unlinkFn(lockPath);
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      return code === 'ENOENT';
+    }
+  } finally {
+    await releaseLock(reclaimLockPath, reclaimToken, readFileFn, unlinkFn);
   }
 }
 
-async function releaseLock(lockPath: string, token: string): Promise<void> {
+async function releaseLock(
+  lockPath: string,
+  token: string,
+  readFileFn: (p: string) => Promise<string>,
+  unlinkFn: (p: string) => Promise<void>,
+): Promise<void> {
   for (let attempt = 0; ; attempt += 1) {
     try {
-      const raw = await fs.readFile(lockPath, 'utf8');
+      const raw = await readFileFn(lockPath);
       const parsed = parseLockRecord(raw);
       if (!parsed || parsed.token !== token || parsed.pid !== process.pid) {
         return;
       }
-      await fs.unlink(lockPath);
+      await unlinkFn(lockPath);
       return;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | null)?.code;
@@ -252,6 +324,7 @@ export async function withProjectRevisionLock<T>(
     options.fsHooks?.openExclusive ?? ((p: string) => fs.open(p, 'wx'));
   const readFileFn =
     options.fsHooks?.readFile ?? ((p: string) => fs.readFile(p, 'utf8'));
+  const unlinkFn = options.fsHooks?.unlink ?? ((p: string) => fs.unlink(p));
 
   const token = randomBytes(12).toString('hex');
   const deadline = Date.now() + timeoutMs;
@@ -264,7 +337,14 @@ export async function withProjectRevisionLock<T>(
   let consecutiveGone = 0;
 
   while (true) {
-    const outcome = await tryAcquireLock(lockPath, token, openExclusiveFn);
+    const outcome = await tryAcquireLock(
+      lockPath,
+      token,
+      openExclusiveFn,
+      readFileFn,
+      unlinkFn,
+      unreadableGraceMs,
+    );
     if (outcome.kind === 'acquired') break;
 
     if (outcome.kind === 'retryable-error') {
@@ -300,7 +380,15 @@ export async function withProjectRevisionLock<T>(
       lastCorruptRaw = null;
       lastHolder = inspection.record;
       if (!checkAlive(inspection.record.pid)) {
-        const reclaimed = await reclaimStaleLock(lockPath, inspection.raw, readFileFn);
+        const reclaimed = await reclaimStaleLock(
+          lockPath,
+          inspection.raw,
+          openExclusiveFn,
+          readFileFn,
+          unlinkFn,
+          checkAlive,
+          unreadableGraceMs,
+        );
         reclaimAttempts += 1;
         if (reclaimed && reclaimAttempts <= MAX_IMMEDIATE_RECLAIMS) {
           continue;
@@ -316,7 +404,15 @@ export async function withProjectRevisionLock<T>(
       // Require full wall-clock observation of the same corrupt payload rather
       // than trusting filesystem mtime (which can be coarse or skewed).
       if (now - firstCorruptAt >= unreadableGraceMs) {
-        const reclaimed = await reclaimStaleLock(lockPath, inspection.raw, readFileFn);
+        const reclaimed = await reclaimStaleLock(
+          lockPath,
+          inspection.raw,
+          openExclusiveFn,
+          readFileFn,
+          unlinkFn,
+          checkAlive,
+          unreadableGraceMs,
+        );
         firstCorruptAt = null;
         lastCorruptRaw = null;
         reclaimAttempts += 1;
@@ -344,6 +440,6 @@ export async function withProjectRevisionLock<T>(
   try {
     return await fn();
   } finally {
-    await releaseLock(lockPath, token);
+    await releaseLock(lockPath, token, readFileFn, unlinkFn);
   }
 }

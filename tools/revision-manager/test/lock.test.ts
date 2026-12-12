@@ -300,4 +300,85 @@ describe('withProjectRevisionLock', () => {
     ).rejects.toMatchObject({ code: 'EACCES' });
     expect(persistentCalls).toBe(9);
   });
+
+  it('serializes concurrent waiters racing to reclaim a dead-PID lock without deleting the winner lock', async () => {
+    const lockPath = path.join(root, REVISION_LOCK_FILE);
+    await fs.writeFile(
+      lockPath,
+      JSON.stringify({ pid: 999_999, token: 'dead-token', createdAt: '2026-01-01T00:00:00Z' }),
+      'utf8',
+    );
+
+    let active = 0;
+    let maxActive = 0;
+    let waiterAInReclaimRead: (() => void) | null = null;
+    const waiterAReachedReclaimRead = new Promise<void>((resolve) => {
+      waiterAInReclaimRead = resolve;
+    });
+    let releaseWaiterAUnlink!: () => void;
+    const waiterAUnlinkGate = new Promise<void>((resolve) => {
+      releaseWaiterAUnlink = resolve;
+    });
+
+    let aReadCount = 0;
+    const waiterA = withProjectRevisionLock(
+      root,
+      async () => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        await delay(30);
+        active -= 1;
+        return 'A';
+      },
+      {
+        isPidAlive: (pid) => pid === process.pid,
+        initialDelayMs: 10,
+        fsHooks: {
+          // Pause Waiter A right after its reclaim re-read so Waiter B races
+          // concurrently for the same stale lock before A unlinks it.
+          readFile: async (p) => {
+            const raw = await fs.readFile(p, 'utf8');
+            if (p === lockPath) {
+              aReadCount += 1;
+              if (aReadCount === 2) {
+                waiterAInReclaimRead?.();
+                await waiterAUnlinkGate;
+              }
+            }
+            return raw;
+          },
+        },
+      },
+    );
+
+    await waiterAReachedReclaimRead;
+    let waiterBRunning = false;
+    const waiterB = withProjectRevisionLock(
+      root,
+      async () => {
+        waiterBRunning = true;
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        await delay(40);
+        active -= 1;
+        return 'B';
+      },
+      {
+        isPidAlive: (pid) => pid === process.pid,
+        initialDelayMs: 5,
+      },
+    );
+
+    await delay(30);
+    // Because Waiter A holds `.revision.lock.reclaim`, Waiter B could NOT
+    // bypass reclaim serialization and enter fn() before A unlinks & runs.
+    expect(waiterBRunning).toBe(false);
+    releaseWaiterAUnlink();
+
+    const results = await Promise.all([waiterA, waiterB]);
+    expect(results).toEqual(['A', 'B']);
+    expect(maxActive).toBe(1);
+    await expect(fs.access(lockPath)).rejects.toThrow();
+    await expect(fs.access(`${lockPath}.reclaim`)).rejects.toThrow();
+  });
 });
