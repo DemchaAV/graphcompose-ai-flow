@@ -198,9 +198,15 @@ the HTTP API path runs as usual. The flow does not break.
 | `graphcompose-bundled`  | Verify family appears in `DefaultFonts.googleFamilies()` and map to a `FontName.*` constant. | `DefaultFonts.library(doc)` already loads them; reference via `FontName.POPPINS` etc. |
 | `google-fonts`          | Mark as `manual_drop_required` and emit a clear note. | Drop TTFs into `assets/fonts/` and register via `FontFamilyDefinition.files(...)`. |
 
-The bundled list mirrors `DefaultFonts.GOOGLE_FONT_FAMILIES` in
-GraphCompose 1.6.0 — see [google-fonts.mjs](./src/google-fonts.mjs) for
-the table.
+The bundled list is derived dynamically from `com.demcha.compose.font.FontName`
+in the active `skills/versions/graphcompose-*` API surface pack (`api/authoring.json`
+for 2.3+ bundles, `api-surface.json` for 2.2), checking in order: explicit
+`--version` / `--skill-pack`, `GRAPHCOMPOSE_VERSION` / `GRAPHCOMPOSE_SKILL_PACK`,
+`resolved-version.json` above the revision directory, and finally the highest
+available 2.2+ pack (35 bundled Google Fonts in 2.2–2.6; pre-2.2 lines without
+JSON API surfaces also fall back to the highest 2.2+ pack). When
+`skills/versions/` is unavailable, [google-fonts.mjs](./src/google-fonts.mjs)
+falls back to the frozen 35-family 2.2+ table.
 
 ## CLI
 
@@ -208,6 +214,7 @@ the table.
 node tools\asset-resolver\src\cli.mjs `
   --revision examples\cv-reference\revisions\revision-003 `
   [--request examples\cv-reference\revisions\revision-003\asset-request.json] `
+  [--version <ver>] [--skill-pack <pack>] `
   [--playwright]
 ```
 
@@ -218,6 +225,10 @@ node tools\asset-resolver\src\cli.mjs `
 - `--playwright` (optional) – enable visual fallback for icons whose
   request entry has `"visual": true`. No-op if `playwright` is not
   installed.
+- `--version` / `--skill-pack` (optional) – select a specific GraphCompose
+  version line or skill pack when resolving bundled Google Fonts (defaults to
+  `resolved-version.json` above `--revision`, then the highest installed 2.2+
+  pack).
 
 ## Failure mode
 

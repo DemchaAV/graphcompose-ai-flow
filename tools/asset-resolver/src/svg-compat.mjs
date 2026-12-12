@@ -29,6 +29,13 @@
 
 /** Path commands SvgPathParser accepts, in either case. */
 const PATH_COMMANDS = /^[MLHVCSQTAZ]$/i;
+/**
+ * Numeric literals in SVG path `d` data, including scientific notation
+ * (e.g. `1e-5`, `.5e-4`, `2.5E+3`, `1.e-3`). Stripped as whole numbers before
+ * checking for unsupported command letters so numeric exponents are not flagged
+ * as an `e`/`E` command, while stray `e`/`E` commands remain exposed.
+ */
+const PATH_NUMBER = /(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/g;
 /** Transforms SvgIconReader composes. Anything else is refused by the reader. */
 const SUPPORTED_TRANSFORMS = new Set(["translate", "scale", "rotate", "matrix"]);
 /** Units SvgStyles.length parses. Relative units are refused. */
@@ -55,7 +62,7 @@ function attributeValues(svg, attribute) {
 
 /** A root width/height is only usable when it is unitless or in px. */
 function usableRootLength(value) {
-  return /^\s*\d*\.?\d+\s*(px)?\s*$/i.test(value ?? "");
+  return /^\s*(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?\s*(?:px)?\s*$/i.test(value ?? "");
 }
 
 /**
@@ -93,7 +100,8 @@ export function checkSvgCompatibility(svgText) {
     if (!/^[Mm]/.test(trimmed)) {
       reasons.push(`path data must start with a moveto, found "${trimmed.slice(0, 8)}"`);
     }
-    for (const command of trimmed.match(/[A-Za-z]/g) ?? []) {
+    const commandsOnly = trimmed.replace(PATH_NUMBER, " ");
+    for (const command of commandsOnly.match(/[A-Za-z]/g) ?? []) {
       if (!PATH_COMMANDS.test(command)) {
         reasons.push(`unsupported path command "${command}"`);
         break;

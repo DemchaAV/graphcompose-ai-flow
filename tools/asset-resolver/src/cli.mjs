@@ -6,7 +6,7 @@
  *   node tools/asset-resolver/src/cli.mjs \
  *     --request   examples/cv-reference/revisions/revision-003/asset-request.json \
  *     --revision  examples/cv-reference/revisions/revision-003 \
- *     [--playwright]
+ *     [--version <ver>] [--skill-pack <pack>] [--playwright]
  *
  * Reads asset-request.json, downloads icons from iconify.design into
  * <revision>/assets/icons/, validates fonts against the GraphCompose bundled
@@ -24,7 +24,7 @@ import { readAssetRequest } from "./plan-reader.mjs";
 import { pickIcon, formatIconRef, rasterizeSvg } from "./iconify.mjs";
 import { cachedDownloadIconSvg } from "./icon-cache.mjs";
 import { checkSvgCompatibility } from "./svg-compat.mjs";
-import { resolveFontRole } from "./google-fonts.mjs";
+import { loadBundledGoogleFamilies, resolveFontRole } from "./google-fonts.mjs";
 import { visualSelectIcon } from "./playwright-fallback.mjs";
 
 const SCRIPT = fileURLToPath(import.meta.url);
@@ -53,8 +53,15 @@ async function main(argv) {
   await fs.mkdir(iconsDir, { recursive: true });
   await fs.mkdir(fontsDir, { recursive: true });
 
+  const versionFlag = optionalValueFlag(flags, "version");
+  const skillPackFlag = optionalValueFlag(flags, "skill-pack");
+  const fontOptions = {
+    revisionDir,
+    ...(versionFlag !== undefined ? { version: versionFlag } : {}),
+    ...(skillPackFlag !== undefined ? { skillPack: skillPackFlag } : {}),
+  };
   const iconResults = await resolveIcons(request.icons, iconsDir, flags.playwright === true, log);
-  const fontResults = resolveFonts(request.fonts, log);
+  const fontResults = resolveFonts(request.fonts, log, fontOptions);
 
   const manifest = {
     schemaVersion: "1.0.0",
@@ -162,10 +169,16 @@ async function resolveIcons(iconRequests, iconsDir, useVisual, log) {
   return results;
 }
 
-function resolveFonts(fontRequests, log) {
+function resolveFonts(fontRequests, log, options = {}) {
+  if (fontRequests.length === 0) return {};
+  const activePack = loadBundledGoogleFamilies(options);
   const results = {};
   for (const fontRequest of fontRequests) {
-    const resolved = resolveFontRole(fontRequest);
+    const resolved = resolveFontRole(fontRequest, {
+      ...options,
+      bundledFamilies: activePack.families,
+      versionLabel: activePack.version,
+    });
     results[resolved.role] = resolved;
     if (resolved.status === "ok") {
       log(`font "${resolved.role}": ${resolved.family} (${resolved.registration}) -> FontName.${resolved.fontName}`);
@@ -199,6 +212,15 @@ function requireFlag(flags, name) {
   const value = flags[name];
   if (value === undefined || value === true || value === "") {
     throw new Error(`required flag --${name} was not provided`);
+  }
+  return value;
+}
+
+function optionalValueFlag(flags, name) {
+  const value = flags[name];
+  if (value === undefined) return undefined;
+  if (value === true || value === "") {
+    throw new Error(`flag --${name} requires a value`);
   }
   return value;
 }
