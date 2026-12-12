@@ -13,10 +13,11 @@ import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 
-import { _internal, statsForCacheRoot } from "../src/icon-cache.mjs";
+import { _internal, resolveCacheRoot, statsForCacheRoot } from "../src/icon-cache.mjs";
 
-const { hashIcon, readCacheEntry, writeCacheEntry } = _internal;
+const { hashIcon, readCacheEntry, writeCacheEntry, DEFAULT_CACHE_ROOT } = _internal;
 
 async function main() {
   const cacheRoot = await fs.mkdtemp(path.join(tmpdir(), "iconcache-smoke-"));
@@ -77,6 +78,22 @@ async function main() {
   assert.equal(emptyStats.entries, 0);
   assert.equal(emptyStats.bytes, 0);
   console.log("smoke: stats on missing dir = ok");
+
+  // 10. default cache root never points inside tools/asset-resolver/.cache
+  const toolCacheDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", ".cache");
+  const norm = (p) => (process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p));
+  const relToToolCache = path.relative(norm(toolCacheDir), norm(DEFAULT_CACHE_ROOT));
+  const insideToolCache = relToToolCache === "" || (!relToToolCache.startsWith("..") && !path.isAbsolute(relToToolCache));
+  assert.ok(
+    !insideToolCache,
+    `DEFAULT_CACHE_ROOT must live outside install tree, got ${DEFAULT_CACHE_ROOT}`,
+  );
+  assert.equal(
+    resolveCacheRoot({ GRAPHCOMPOSE_CACHE_DIR: cacheRoot }),
+    path.join(cacheRoot, "icons"),
+    "resolveCacheRoot must honor GRAPHCOMPOSE_CACHE_DIR",
+  );
+  console.log("smoke: relocated cache root = ok");
 
   await fs.rm(cacheRoot, { recursive: true, force: true });
   console.log("smoke: PASS");
