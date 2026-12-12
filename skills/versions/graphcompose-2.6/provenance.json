@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "note": "Provenance for one extraction run. Never committed: a tracked file cannot hold the SHA of the commit it belongs to, and class digests are not reproducible across machines, so neither belongs in a gate.",
+  "version": "2.6.0",
+  "mode": "reactor",
+  "generator": "knowledge/tools/api-surface/extract-api.mjs",
+  "generatorVersion": "2.0.0",
+  "generatedAt": "2026-12-10T20:57:46.503Z",
+  "git": {
+    "commit": "40957e172273bb10e6c6ef8780e199c6cf12871b",
+    "branch": "HEAD",
+    "dirty": false
+  },
+  "artifacts": [
+    {
+      "artifact": "graph-compose-core",
+      "source": "core/target/classes",
+      "sha256": "de42a78fcf79e97515abae72f5e38b9dbdb4a5d6f259bed5768f82b6cdf570ba"
+    },
+    {
+      "artifact": "graph-compose-templates",
+      "source": "templates/target/classes",
+      "sha256": "7b7c5beff3c4103e9d32d6d665baeb2e3d25240499d381227a8c7dd8ee5edff2"
+    },
+    {
+      "artifact": "graph-compose-render-pdf",
+      "source": "render-pdf/target/classes",
+      "sha256": "ec8e19d7ead1c98620cc2fda0c5973f807cddc88f025dc47b61b512c4a9a5e48"
+    },
+    {
+      "artifact": "graph-compose-render-docx",
+      "source": "render-docx/target/classes",
+      "sha256": "f3b3ab3d4fae9558d704ecd83f1e7caeb3a4df1752ac94589566ae6248509915"
+    },
+    {
+      "artifact": "graph-compose-render-pptx",
+      "source": "render-pptx/target/classes",
+      "sha256": "ee0bada87ba071bfa5371120bad9261e4b488078b8445a7aea152ba11b60721f"
+    },
+    {
+      "artifact": "graph-compose-testing",
+      "source": "testing/target/classes",
+      "sha256": "af3cb5f9d2b408ab7a9d851368949681c21a04b77731b7ed4c174ca81e760842"
+    }
+  ]
+}
