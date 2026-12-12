@@ -10,8 +10,8 @@ the harness migration — described below and in
 
 The seven original phases and the harness migration are both shipped;
 the migration merged before v0.21.0. The pinned line is
-**GraphCompose 2.5**, whose pack is imported from the release knowledge
-bundle — as 2.3's and 2.4's have been since v0.22.0 — and answers routing as well as
+**GraphCompose 2.6**, whose pack is imported from the release knowledge
+bundle — as 2.3's, 2.4's and 2.5's have been since v0.22.0 — and answers routing as well as
 API questions.
 
 Fixture validation still runs against `io.github.demchaav:graph-compose:2.2.0`,
