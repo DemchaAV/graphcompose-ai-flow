@@ -52,6 +52,35 @@ async function makeTempDir(prefix) {
   return fs.mkdtemp(path.join(os.tmpdir(), prefix));
 }
 
+/**
+ * Simulate an in-flight HTTP socket that stays open until `signal` aborts.
+ *
+ * `AbortSignal.timeout()` uses an unref'd internal timer, so a bare Promise
+ * waiting only on `signal` holds no ref'd event-loop handle — on Node 20's
+ * `node:test`, the event loop exits early with ERR_TEST_FAILURE before the
+ * timeout fires. Holding a ref'd guard timer (cleared immediately on abort)
+ * mirrors an open socket and also prevents hanging if a signal never fires.
+ */
+function waitForAbort(signal, guardMs = 5000) {
+  if (!signal) {
+    return Promise.reject(new Error("expected AbortSignal"));
+  }
+  if (signal.aborted) {
+    return Promise.reject(signal.reason);
+  }
+  return new Promise((_resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(keepAlive);
+      reject(signal.reason);
+    };
+    const keepAlive = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      reject(new Error(`expected signal to abort within ${guardMs}ms`));
+    }, guardMs);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 // --- iconify: fetchWithRetry -------------------------------------------------
 
 test("fetchWithRetry attaches a fresh AbortSignal per attempt and retries 5xx with exponential backoff", async () => {
@@ -224,19 +253,21 @@ test("fetchWithRetry retries network errors and real AbortSignal.timeout expirat
   // 2. Real AbortSignal.timeout triggers TimeoutError and retries with a fresh signal
   let timeoutCalls = 0;
   const timeoutSleeps = [];
+  const timeoutRetryErrors = [];
   const timeoutRes = await fetchWithRetry("https://api.iconify.design/mdi/phone.svg", {
     timeoutMs: 25,
     maxAttempts: 3,
     baseDelayMs: 0,
+    onRetry: (info) => {
+      timeoutRetryErrors.push(info.error?.name);
+    },
     sleep: async (ms) => {
       timeoutSleeps.push(ms);
     },
     fetchImpl: async (_url, init) => {
       timeoutCalls += 1;
       if (timeoutCalls === 1) {
-        return new Promise((_resolve, reject) => {
-          init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
-        });
+        return waitForAbort(init.signal);
       }
       assert.equal(init.signal.aborted, false, "retry attempt must get an unaborted signal");
       return new Response("after-timeout", { status: 200 });
@@ -244,6 +275,7 @@ test("fetchWithRetry retries network errors and real AbortSignal.timeout expirat
   });
   assert.equal(timeoutCalls, 2);
   assert.deepEqual(timeoutSleeps, [0]);
+  assert.deepEqual(timeoutRetryErrors, ["TimeoutError"]);
   assert.equal(await timeoutRes.text(), "after-timeout");
 
   // 3. Exhausted timeouts rethrow TimeoutError with no trailing sleep
@@ -260,9 +292,7 @@ test("fetchWithRetry retries network errors and real AbortSignal.timeout expirat
         },
         fetchImpl: async (_url, init) => {
           exhaustedCalls += 1;
-          return new Promise((_resolve, reject) => {
-            init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
-          });
+          return waitForAbort(init.signal);
         },
       }),
     (err) => err?.name === "TimeoutError",
