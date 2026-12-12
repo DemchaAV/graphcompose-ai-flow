@@ -76,6 +76,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 
+import { InputValidationError, validateRevisionId } from "./lib/input-validation.mjs";
 import { installRoot, requireProjectDir, resolveWorkspace } from "./lib/workspace.mjs";
 import { findDataFile } from "./lib/data-spec.mjs";
 import { loadPipelineConfig } from "./lib/pipeline-config.mjs";
@@ -152,6 +153,17 @@ if (args.contract !== null) {
 }
 
 if (!args.project) usage(2);
+if (args.revision !== null) {
+  try {
+    validateRevisionId(args.revision, "--revision");
+  } catch (err) {
+    if (err instanceof InputValidationError) {
+      process.stderr.write(`[analysis] ${err.message}\n`);
+      process.exit(2);
+    }
+    throw err;
+  }
+}
 if (args.for !== "plan" && args.for !== "authoring") {
   process.stderr.write(`[analysis] --for takes plan or authoring, not "${args.for}"\n`);
   usage(2);
@@ -192,6 +204,16 @@ const revisionId = args.revision ?? project.currentDraftRevisionId;
 if (!revisionId) {
   process.stderr.write(`[analysis] ${args.project} has no draft revision, and none was named\n`);
   process.exit(2);
+}
+const revisionLabel = args.revision !== null ? "--revision" : "currentDraftRevisionId";
+try {
+  validateRevisionId(revisionId, revisionLabel);
+} catch (err) {
+  if (err instanceof InputValidationError) {
+    process.stderr.write(`[analysis] ${err.message}\n`);
+    process.exit(2);
+  }
+  throw err;
 }
 const revisionDir = path.join(projectDir, "revisions", revisionId);
 const barrierStartedAt = Date.now();

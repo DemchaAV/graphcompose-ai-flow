@@ -40,16 +40,216 @@
  * RENDER_NO_SKIP=1 forces the full pipeline regardless of scope.
  */
 
-import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import {
+  InputValidationError,
+  assertPathInside,
+  spawnToolSync,
+  validateOutputSuffix,
+  validateProjectId,
+  validateRevisionId,
+  validateSafePath,
+} from "./input-validation.mjs";
 import { createLiveMirror } from "./live-mirror.mjs";
 import { acquireProjectLock, ProjectLockedError } from "./project-lock.mjs";
 import { describeSeal, sealState } from "./revision-seal.mjs";
 import { ensureSkillValidationVerdict } from "./skill-validation-gate.mjs";
+
+const SANDBOX_MODE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+const SANDBOX_DISABLED_VALUES = new Set(["0", "false", "off", "none"]);
+const SANDBOX_DEFAULT_VALUES = new Set(["1", "true", "default"]);
+
+/**
+ * Parse and validate the `--sandbox` CLI option / `GRAPHCOMPOSE_SANDBOX` env var.
+ *
+ * Explicit CLI `false` (`--no-sandbox`) disables sandboxing even when the
+ * environment variable is set. Omitting both defaults to direct `java`.
+ *
+ * @param {boolean|string|null|undefined} raw
+ * @param {NodeJS.ProcessEnv} [env=process.env]
+ * @returns {{ enabled: boolean, mode: string|null }}
+ */
+export function parseSandboxOption(raw, env = process.env) {
+  if (raw === false) return { enabled: false, mode: null };
+  if (raw === true) return { enabled: true, mode: "default" };
+
+  if (raw === null || raw === undefined) {
+    const fromEnv = env?.GRAPHCOMPOSE_SANDBOX;
+    if (fromEnv === undefined || fromEnv === null || String(fromEnv).trim() === "") {
+      return { enabled: false, mode: null };
+    }
+    return parseSandboxOption(String(fromEnv), {});
+  }
+
+  if (typeof raw !== "string") {
+    throw new InputValidationError(
+      `invalid sandbox option ${JSON.stringify(raw)} — expected boolean or mode name`,
+      { field: "sandbox", code: "INVALID_SANDBOX_MODE" },
+    );
+  }
+
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    throw new InputValidationError(
+      "invalid sandbox mode \"\" — pass --sandbox for default mode or --sandbox=<mode>",
+      { field: "sandbox", code: "INVALID_SANDBOX_MODE" },
+    );
+  }
+  const lower = trimmed.toLowerCase();
+  if (SANDBOX_DISABLED_VALUES.has(lower)) return { enabled: false, mode: null };
+  if (SANDBOX_DEFAULT_VALUES.has(lower)) return { enabled: true, mode: "default" };
+
+  if (trimmed.includes("..") || !SANDBOX_MODE_PATTERN.test(trimmed)) {
+    throw new InputValidationError(
+      `invalid sandbox mode ${JSON.stringify(raw)} — expected a simple mode name of letters, digits, dashes or underscores (e.g. "docker")`,
+      { field: "sandbox", code: "INVALID_SANDBOX_MODE" },
+    );
+  }
+  return { enabled: true, mode: lower };
+}
+
+/**
+ * Resolve how the Java render command will be invoked: directly via `java` when
+ * sandboxing is off, or through a runner under `tools/preview-renderer/sandbox/`
+ * when sandboxing is requested.
+ *
+ * Fails closed when sandboxing is requested and no runner is present — never
+ * falls back silently to unsandboxed `java`.
+ *
+ * @param {object} options
+ * @param {string} options.repoRoot
+ * @param {boolean|string|null} [options.sandbox=null]
+ * @param {string[]} [options.javaArgs=[]]
+ * @param {string|null} [options.revisionDir=null]
+ * @param {string|null} [options.projectDir=null]
+ * @param {string|null} [options.rendererJar=null]
+ * @param {string|null} [options.renderClasspathFile=null]
+ * @param {string|null} [options.sandboxDir=null]
+ * @param {NodeJS.ProcessEnv} [options.env=process.env]
+ * @param {NodeJS.Platform} [options.platform=process.platform]
+ * @param {string} [options.execPath=process.execPath]
+ * @param {(p: string) => boolean} [options.existsSync=fs.existsSync]
+ * @returns {{ enabled: boolean, mode: string|null, runner: string|null, command: string, args: string[] }}
+ */
+export function resolveSandboxInvocation({
+  repoRoot,
+  sandbox = null,
+  javaArgs = [],
+  revisionDir = null,
+  projectDir = null,
+  rendererJar = null,
+  renderClasspathFile = null,
+  sandboxDir = null,
+  env = process.env,
+  platform = process.platform,
+  execPath = process.execPath,
+  existsSync = null,
+} = {}) {
+  const parsed = parseSandboxOption(sandbox, env);
+  if (!parsed.enabled) {
+    return {
+      enabled: false,
+      mode: null,
+      runner: null,
+      command: "java",
+      args: [...javaArgs],
+    };
+  }
+
+  const mode = parsed.mode;
+  const dir = sandboxDir ?? path.join(repoRoot, "tools", "preview-renderer", "sandbox");
+  const isWindows = platform === "win32";
+  const isRunnerFile =
+    existsSync ??
+    ((candidate) => {
+      try {
+        return fs.statSync(candidate).isFile();
+      } catch {
+        return false;
+      }
+    });
+
+  const candidateNames =
+    mode === "default"
+      ? [
+          "run-sandbox.mjs",
+          "run-sandbox.js",
+          ...(isWindows ? [] : ["run-sandbox.sh"]),
+          "run-docker.mjs",
+          ...(isWindows ? [] : ["run-docker.sh"]),
+        ]
+      : [
+          `run-${mode}.mjs`,
+          `${mode}.mjs`,
+          `run-${mode}.js`,
+          ...(isWindows ? [] : [`run-${mode}.sh`, `${mode}.sh`]),
+          "run-sandbox.mjs",
+          "run-sandbox.js",
+          ...(isWindows ? [] : ["run-sandbox.sh"]),
+        ];
+
+  let runner = null;
+  for (const name of candidateNames) {
+    const candidate = assertPathInside(dir, name, { label: "sandbox runner", allowEqual: false });
+    if (isRunnerFile(candidate)) {
+      runner = candidate;
+      break;
+    }
+  }
+
+  if (!runner) {
+    const err = new Error(
+      `sandbox render requested (mode=${mode}), but no sandbox runner was found under ${dir}. ` +
+        `Add a runner under tools/preview-renderer/sandbox/ (e.g. run-sandbox.mjs or run-${mode}.mjs), ` +
+        "or omit --sandbox to run Java directly.",
+    );
+    err.code = "SANDBOX_RUNNER_MISSING";
+    throw err;
+  }
+
+  const runnerArgs = [
+    "--mode",
+    mode,
+    ...(revisionDir ? ["--revision", revisionDir] : []),
+    ...(projectDir ? ["--project-dir", projectDir] : []),
+    ...(rendererJar ? ["--renderer-jar", rendererJar] : []),
+    ...(renderClasspathFile ? ["--classpath-file", renderClasspathFile] : []),
+    "--",
+    "java",
+    ...javaArgs,
+  ];
+
+  const isNodeRunner = /\.(?:m|c)?js$/i.test(runner);
+  return {
+    enabled: true,
+    mode,
+    runner,
+    command: isNodeRunner ? execPath : "sh",
+    args: [runner, ...runnerArgs],
+  };
+}
+
+/**
+ * Build the final command + args for a Java render pass, applying the sandbox
+ * hook when requested.
+ *
+ * @param {Parameters<typeof resolveSandboxInvocation>[0]} options
+ * @returns {{ command: string, args: string[], sandboxed: boolean, mode: string|null, runner: string|null }}
+ */
+export function buildRenderCommand(options) {
+  const resolved = resolveSandboxInvocation(options);
+  return {
+    command: resolved.command,
+    args: resolved.args,
+    sandboxed: resolved.enabled,
+    mode: resolved.mode,
+    runner: resolved.runner,
+  };
+}
 
 /** A short content hash, for cache stamps. */
 function hashFile(file) {
@@ -115,7 +315,21 @@ export function runRender({
   projectDir: explicitProjectDir,
   dataFileOverride = null,
   outputSuffix = "",
+  sandbox = null,
 }) {
+  try {
+    validateProjectId(projectId, "projectId");
+    validateRevisionId(revisionId, "revisionId");
+    validateOutputSuffix(outputSuffix, "outputSuffix");
+    if (dataFileOverride !== null && dataFileOverride !== undefined) {
+      validateSafePath(dataFileOverride, { label: "dataFileOverride" });
+    }
+    parseSandboxOption(sandbox);
+  } catch (err) {
+    if (err instanceof InputValidationError) abort(err.message);
+    throw err;
+  }
+
   const projectDir = explicitProjectDir ?? path.join(repoRoot, "examples", projectId);
   const templateProjectPath = path.join(projectDir, "template-project.json");
   if (!fs.existsSync(templateProjectPath)) {
@@ -128,6 +342,14 @@ export function runRender({
   const revisionDir = path.join(projectDir, "revisions", revisionId);
   if (!fs.existsSync(revisionDir)) {
     abort(`revision not found: ${revisionDir}`);
+  }
+
+  // Fail closed before acquiring locks or running Maven/asset-resolver if
+  // --sandbox (or GRAPHCOMPOSE_SANDBOX) was requested without an installed runner.
+  try {
+    resolveSandboxInvocation({ repoRoot, sandbox, revisionDir, projectDir });
+  } catch (err) {
+    abort(err.message);
   }
 
   // One render per project at a time. Two terminals on one project race on
@@ -176,7 +398,17 @@ export function runRender({
     (renderConfig.debugPass !== false && process.env.RENDER_DEBUG === "1");
   const runnerPomRelPath =
     renderConfig.runnerPomRelPath || "render-runner/pom.xml";
-  const runnerPom = path.join(projectDir, runnerPomRelPath);
+  let runnerPom;
+  try {
+    runnerPom = assertPathInside(
+      projectDir,
+      validateSafePath(runnerPomRelPath, { label: "runnerPomRelPath" }),
+      { label: "runnerPomRelPath", allowEqual: false },
+    );
+  } catch (err) {
+    if (err instanceof InputValidationError) abort(err.message);
+    throw err;
+  }
   const runnerDir = path.dirname(runnerPom);
   const assetResolverEnabled = renderConfig.assetResolverEnabled !== false;
 
@@ -213,7 +445,16 @@ export function runRender({
   const fixtureRender = outputSuffix !== "";
   const outputPdf = path.join(revisionDir, `output${outputSuffix}.pdf`);
   const debugPdf = path.join(revisionDir, `output${outputSuffix}-debug.pdf`);
-  const dataFile = dataDriven ? path.join(revisionDir, dataFileName) : null;
+  let dataFile = null;
+  if (dataDriven) {
+    try {
+      const candidateDataFile = path.resolve(revisionDir, validateSafePath(dataFileName, { label: "dataFile" }));
+      dataFile = assertPathInside(projectDir, candidateDataFile, { label: "dataFile" });
+    } catch (err) {
+      if (err instanceof InputValidationError) abort(err.message);
+      throw err;
+    }
+  }
   // 0. Revision discipline
   //
   // A revision that already carries a review has had its pass judged. Rendering
@@ -458,8 +699,8 @@ export function runRender({
   if (rendererJar !== previewRendererJar) console.log(`> renderer jar: ${rendererJar}`);
 
   // 5. Render pass 1 — clean PDF + output.png
-  runJava(
-    [
+  runRenderJava({
+    args: [
       // Both names while published templates read either. `template.dir` is
       // what authoring-rules tells new templates to read; `revision.dir` is
       // what every bundle published before that rule reads, and its provider
@@ -496,8 +737,14 @@ export function runRender({
       // here would undo that silently and make the line it prints untrue.
       ...(fixtureRender ? [] : ["--pages", String(pages)]),
     ],
+    cwd: repoRoot,
     repoRoot,
-  );
+    sandbox,
+    revisionDir,
+    projectDir,
+    rendererJar,
+    renderClasspathFile,
+  });
 
   // A suffixed render is a fixture, not something anyone looks at: a checker
   // reads its PDF. The debug overlay exists for a human and the page rasters for
@@ -538,8 +785,8 @@ export function runRender({
 
   // 7. Render pass 2 — debug PDF + output-debug.png
   console.log("> rendering debug pass with --guide-lines");
-  runJava(
-    [
+  runRenderJava({
+    args: [
       // Both names while published templates read either. `template.dir` is
       // what authoring-rules tells new templates to read; `revision.dir` is
       // what every bundle published before that rule reads, and its provider
@@ -570,8 +817,14 @@ export function runRender({
       "--guide-lines",
       "true",
     ],
+    cwd: repoRoot,
     repoRoot,
-  );
+    sandbox,
+    revisionDir,
+    projectDir,
+    rendererJar,
+    renderClasspathFile,
+  });
 
   // The debug pass asks for its continuation pages the same way.
 
@@ -734,7 +987,7 @@ function javacAvailable() {
     try {
       // No shell: CreateProcess resolves javac.exe from PATH on Windows, and a
       // shell with arguments is the thing Node deprecates (DEP0190).
-      javacProbe = spawnSync("javac", ["-version"], { encoding: "utf8" }).status === 0;
+      javacProbe = spawnToolSync("javac", ["-version"], { encoding: "utf8" }).status === 0;
     } catch {
       javacProbe = false;
     }
@@ -743,24 +996,51 @@ function javacAvailable() {
 }
 
 function runMaven(args, cwd) {
-  if (process.platform === "win32") {
-    run("cmd.exe", ["/d", "/s", "/c", "mvn", ...args], cwd);
-    return;
-  }
   run("mvn", args, cwd);
 }
 
-function runJava(args, cwd) {
-  run("java", args, cwd);
+function runRenderJava({
+  args,
+  cwd,
+  repoRoot,
+  sandbox,
+  revisionDir,
+  projectDir,
+  rendererJar,
+  renderClasspathFile,
+}) {
+  let invocation;
+  try {
+    invocation = buildRenderCommand({
+      repoRoot,
+      sandbox,
+      javaArgs: args,
+      revisionDir,
+      projectDir,
+      rendererJar,
+      renderClasspathFile,
+    });
+  } catch (err) {
+    abort(err.message);
+  }
+  if (invocation.sandboxed) {
+    console.log(`> sandbox (${invocation.mode}) via ${path.basename(invocation.runner)}`);
+  }
+  run(invocation.command, invocation.args, cwd);
 }
 
 function run(command, args, cwd) {
   console.log(`> ${command} ${args.map(quoteArg).join(" ")}`);
-  const result = spawnSync(command, args, {
-    cwd,
-    stdio: "inherit",
-    shell: false,
-  });
+  let result;
+  try {
+    result = spawnToolSync(command, args, {
+      cwd,
+      stdio: "inherit",
+    });
+  } catch (err) {
+    if (err instanceof InputValidationError) abort(err.message);
+    throw err;
+  }
   if (result.error) {
     console.error(result.error.message);
     process.exit(1);

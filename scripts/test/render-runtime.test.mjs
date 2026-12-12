@@ -18,12 +18,23 @@
  */
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
-import { jarIsStale } from "../lib/render-runtime.mjs";
+import { InputValidationError } from "../lib/input-validation.mjs";
+import {
+  buildRenderCommand,
+  jarIsStale,
+  parseSandboxOption,
+  resolveSandboxInvocation,
+} from "../lib/render-runtime.mjs";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const RENDER_CLI = path.join(repoRoot, "scripts", "render.mjs");
 
 function tempDir(label) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `gcrt-${label}-`));
@@ -105,4 +116,198 @@ test("an input that does not exist is skipped rather than fatal", () => {
   const s = scenario("missing");
   const reason = jarIsStale(s.jar, [...s.inputs, path.join(s.dir, "not-here")]);
   assert.equal(reason, null);
+});
+
+// ------------------------------------------------ sandbox hook & validation ---
+
+test("parseSandboxOption handles CLI flags, env fallback, opt-out, and rejects unsafe modes", () => {
+  assert.deepEqual(parseSandboxOption(null, {}), { enabled: false, mode: null });
+  assert.deepEqual(parseSandboxOption(undefined, { GRAPHCOMPOSE_SANDBOX: "0" }), { enabled: false, mode: null });
+  assert.deepEqual(parseSandboxOption(undefined, { GRAPHCOMPOSE_SANDBOX: "off" }), { enabled: false, mode: null });
+  assert.deepEqual(parseSandboxOption(undefined, { GRAPHCOMPOSE_SANDBOX: "1" }), { enabled: true, mode: "default" });
+  assert.deepEqual(parseSandboxOption(undefined, { GRAPHCOMPOSE_SANDBOX: "docker" }), { enabled: true, mode: "docker" });
+  assert.deepEqual(parseSandboxOption(false, { GRAPHCOMPOSE_SANDBOX: "docker" }), { enabled: false, mode: null });
+  assert.deepEqual(parseSandboxOption(true, {}), { enabled: true, mode: "default" });
+  assert.deepEqual(parseSandboxOption("Docker", {}), { enabled: true, mode: "docker" });
+
+  for (const bad of ["", "   ", "../docker", "docker&calc", "docker/run", "docker mode"]) {
+    assert.throws(
+      () => parseSandboxOption(bad, {}),
+      (err) => err instanceof InputValidationError && err.code === "INVALID_SANDBOX_MODE",
+      `expected rejection for sandbox mode ${JSON.stringify(bad)}`,
+    );
+  }
+});
+
+test("buildRenderCommand defaults to direct java when sandbox is omitted", () => {
+  const cmd = buildRenderCommand({
+    repoRoot,
+    sandbox: null,
+    javaArgs: ["-jar", "renderer.jar", "render"],
+    env: {},
+  });
+  assert.equal(cmd.sandboxed, false);
+  assert.equal(cmd.mode, null);
+  assert.equal(cmd.runner, null);
+  assert.equal(cmd.command, "java");
+  assert.deepEqual(cmd.args, ["-jar", "renderer.jar", "render"]);
+});
+
+test("resolveSandboxInvocation fails closed when --sandbox is enabled and no runner exists (or candidate is a directory)", () => {
+  const emptyRepo = tempDir("nosandbox");
+  const fakeDirRunner = path.join(emptyRepo, "tools", "preview-renderer", "sandbox", "run-docker.mjs");
+  fs.mkdirSync(fakeDirRunner, { recursive: true });
+  assert.throws(
+    () =>
+      resolveSandboxInvocation({
+        repoRoot: emptyRepo,
+        sandbox: "docker",
+        javaArgs: ["-jar", "renderer.jar"],
+        env: {},
+      }),
+    (err) => err.code === "SANDBOX_RUNNER_MISSING" && /mode=docker/.test(err.message),
+  );
+});
+
+test("buildRenderCommand dispatches to a runner under tools/preview-renderer/sandbox/ when present", () => {
+  const fakeRepo = tempDir("withsandbox");
+  const sandboxDir = path.join(fakeRepo, "tools", "preview-renderer", "sandbox");
+  fs.mkdirSync(sandboxDir, { recursive: true });
+  const dockerRunner = path.join(sandboxDir, "run-docker.mjs");
+  fs.writeFileSync(dockerRunner, "// mock runner\n", "utf8");
+
+  const cmd = buildRenderCommand({
+    repoRoot: fakeRepo,
+    sandbox: "docker",
+    javaArgs: ["-jar", "renderer.jar", "render"],
+    revisionDir: "/ws/projects/demo/revisions/revision-001",
+    projectDir: "/ws/projects/demo",
+    rendererJar: "/tmp/renderer.jar",
+    renderClasspathFile: "/ws/cp.txt",
+    env: {},
+  });
+
+  assert.equal(cmd.sandboxed, true);
+  assert.equal(cmd.mode, "docker");
+  assert.equal(cmd.runner, dockerRunner);
+  assert.equal(cmd.command, process.execPath);
+  assert.equal(cmd.args[0], dockerRunner);
+  assert.ok(cmd.args.includes("--mode"));
+  assert.ok(cmd.args.includes("docker"));
+  assert.deepEqual(cmd.args.slice(-5), ["--", "java", "-jar", "renderer.jar", "render"]);
+});
+
+function renderWorkspace(label) {
+  const host = tempDir(label);
+  const root = path.join(host, "graphcompose-flow");
+  const project = path.join(root, "projects", "demo");
+  const revision = path.join(project, "revisions", "revision-001");
+  fs.mkdirSync(revision, { recursive: true });
+  fs.writeFileSync(path.join(root, "flow.config.json"), JSON.stringify({ schemaVersion: 1 }), "utf8");
+  fs.writeFileSync(
+    path.join(project, "template-project.json"),
+    JSON.stringify({ projectName: "demo", schemaVersion: 1, render: { templateClass: "com.example.Demo" } }),
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(revision, "revision.json"),
+    JSON.stringify({ id: "revision-001", status: "DRAFT", schemaVersion: 1 }),
+    "utf8",
+  );
+  return { root, project, revision };
+}
+
+test("render.mjs rejects invalid revisionId, suffix, dataFile traversal, and missing sandbox runner with exit 2", () => {
+  const ws = renderWorkspace("cli-validation");
+
+  const badRev = spawnSync(
+    process.execPath,
+    [RENDER_CLI, "--root", ws.root, "--project", "demo", "--revision", "../escape"],
+    { encoding: "utf8" },
+  );
+  assert.equal(badRev.status, 2);
+  assert.match(badRev.stderr, /invalid --revision/i);
+
+  const emptyRev = spawnSync(
+    process.execPath,
+    [RENDER_CLI, "--root", ws.root, "--project", "demo", "--revision", ""],
+    { encoding: "utf8" },
+  );
+  assert.equal(emptyRev.status, 2);
+  assert.match(emptyRev.stderr, /invalid --revision/i);
+
+  const unknownFlag = spawnSync(
+    process.execPath,
+    [RENDER_CLI, "--root", ws.root, "--project", "demo", "--revision", "revision-001", "--sandox"],
+    { encoding: "utf8" },
+  );
+  assert.equal(unknownFlag.status, 2);
+  assert.match(unknownFlag.stderr, /unknown argument: --sandox/i);
+
+  const extraPositional = spawnSync(
+    process.execPath,
+    [RENDER_CLI, "--root", ws.root, "--project", "demo", "--revision", "revision-001", "--sandbox", "docker"],
+    { encoding: "utf8" },
+  );
+  assert.equal(extraPositional.status, 2);
+  assert.match(extraPositional.stderr, /unexpected positional argument/i);
+
+  const badSuffix = spawnSync(
+    process.execPath,
+    [RENDER_CLI, "--root", ws.root, "--project", "demo", "--revision", "revision-001", "--suffix", "../bad"],
+    { encoding: "utf8" },
+  );
+  assert.equal(badSuffix.status, 2);
+  assert.match(badSuffix.stderr, /invalid --suffix/i);
+
+  const badData = spawnSync(
+    process.execPath,
+    [RENDER_CLI, "--root", ws.root, "--project", "demo", "--revision", "revision-001", "--data-file", "../../../etc/passwd"],
+    { encoding: "utf8" },
+  );
+  assert.equal(badData.status, 2);
+  assert.match(badData.stderr, /resolves outside allowed base directory/i);
+
+  const badSandbox = spawnSync(
+    process.execPath,
+    [RENDER_CLI, "--root", ws.root, "--project", "demo", "--revision", "revision-001", "--sandbox=../evil"],
+    { encoding: "utf8" },
+  );
+  assert.equal(badSandbox.status, 2);
+  assert.match(badSandbox.stderr, /invalid sandbox mode/i);
+
+  const missingSandbox = spawnSync(
+    process.execPath,
+    [RENDER_CLI, "--root", ws.root, "--project", "demo", "--revision", "revision-001", "--sandbox=nonexistent-mode"],
+    { encoding: "utf8" },
+  );
+  assert.equal(missingSandbox.status, 2);
+  assert.match(missingSandbox.stderr, /no sandbox runner was found/i);
+
+  const envSandbox = spawnSync(
+    process.execPath,
+    [RENDER_CLI, "--root", ws.root, "--project", "demo", "--revision", "revision-001"],
+    { encoding: "utf8", env: { ...process.env, GRAPHCOMPOSE_SANDBOX: "nonexistent-mode" } },
+  );
+  assert.equal(envSandbox.status, 2);
+  assert.match(envSandbox.stderr, /no sandbox runner was found/i);
+
+  // Tampered runnerPomRelPath escaping projectDir must also fail closed.
+  const tamperedWs = renderWorkspace("cli-bad-pom");
+  fs.writeFileSync(
+    path.join(tamperedWs.project, "template-project.json"),
+    JSON.stringify({
+      projectName: "demo",
+      schemaVersion: 1,
+      render: { templateClass: "com.example.Demo", runnerPomRelPath: "../../../evil/pom.xml" },
+    }),
+    "utf8",
+  );
+  const badPom = spawnSync(
+    process.execPath,
+    [RENDER_CLI, "--root", tamperedWs.root, "--project", "demo", "--revision", "revision-001"],
+    { encoding: "utf8" },
+  );
+  assert.equal(badPom.status, 2);
+  assert.match(badPom.stderr, /invalid runnerPomRelPath/i);
 });

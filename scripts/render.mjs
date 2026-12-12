@@ -21,7 +21,14 @@
  * RENDER_NO_SKIP=1 forces the full pipeline regardless of revision scope.
  */
 
-import { runRender } from "./lib/render-runtime.mjs";
+import {
+  InputValidationError,
+  validateOutputSuffix,
+  validateProjectId,
+  validateRevisionId,
+  validateSafePath,
+} from "./lib/input-validation.mjs";
+import { parseSandboxOption, runRender } from "./lib/render-runtime.mjs";
 import {
   describeWorkspaceLine,
   installRoot,
@@ -31,13 +38,33 @@ import {
 
 const repoRoot = installRoot();
 
-const { projectId, revisionId, root, dataFile, suffix } = parseArgs(process.argv.slice(2));
-if (!projectId) {
-  console.error(
-    "usage: node scripts/render.mjs <project-id> [revision-id] [--root <workspace>]\n" +
-      "       node scripts/render.mjs --project <id> --revision <id>",
+function printUsage(code = 2) {
+  const out = code === 0 ? process.stdout : process.stderr;
+  out.write(
+    "usage: node scripts/render.mjs <project-id> [revision-id] [--root <workspace>] [--sandbox[=<mode>]]\n" +
+      "       node scripts/render.mjs --project <id> --revision <id> [--data-file <path>] [--suffix <str>] [--sandbox[=<mode>] | --no-sandbox]\n",
   );
-  process.exit(2);
+  process.exit(code);
+}
+
+const { projectId, revisionId, root, dataFile, suffix, sandbox } = parseArgs(process.argv.slice(2));
+if (!projectId) {
+  printUsage(2);
+}
+
+try {
+  validateProjectId(projectId, "--project");
+  validateRevisionId(revisionId, "--revision");
+  validateOutputSuffix(suffix, "--suffix");
+  if (dataFile !== null) validateSafePath(dataFile, { label: "--data-file" });
+  if (root !== null) validateSafePath(root, { label: "--root" });
+  parseSandboxOption(sandbox);
+} catch (err) {
+  if (err instanceof InputValidationError) {
+    console.error(`[render] ${err.message}`);
+    process.exit(2);
+  }
+  throw err;
 }
 
 const workspace = resolveWorkspace({ explicitRoot: root });
@@ -52,7 +79,15 @@ try {
   process.exit(2);
 }
 
-runRender({ repoRoot, projectId, revisionId, projectDir, dataFileOverride: dataFile, outputSuffix: suffix });
+runRender({
+  repoRoot,
+  projectId,
+  revisionId,
+  projectDir,
+  dataFileOverride: dataFile,
+  outputSuffix: suffix,
+  sandbox,
+});
 
 function parseArgs(args) {
   let projectId = null;
@@ -60,38 +95,73 @@ function parseArgs(args) {
   let root = null;
   let dataFile = null;
   let suffix = "";
+  let sandbox = null;
   const positional = [];
+
+  const requireValue = (flag, index) => {
+    const val = args[index + 1];
+    if (val === undefined) {
+      console.error(`[render] ${flag} requires a value`);
+      printUsage(2);
+    }
+    return val;
+  };
+
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
+    if (arg === "--help" || arg === "-h") {
+      printUsage(0);
+    }
     if (arg === "--project" || arg === "-p") {
-      projectId = args[i + 1];
+      projectId = requireValue(arg, i);
       i += 1;
       continue;
     }
     if (arg === "--revision" || arg === "-r") {
-      revisionId = args[i + 1];
+      revisionId = requireValue(arg, i);
       i += 1;
       continue;
     }
     if (arg === "--root") {
-      root = args[i + 1];
+      root = requireValue(arg, i);
       i += 1;
       continue;
     }
     if (arg === "--data-file") {
-      dataFile = args[i + 1];
+      dataFile = requireValue(arg, i);
       i += 1;
       continue;
     }
     if (arg === "--suffix") {
-      suffix = args[i + 1];
+      suffix = requireValue(arg, i);
       i += 1;
       continue;
     }
-    if (!arg.startsWith("--")) positional.push(arg);
+    if (arg === "--sandbox") {
+      sandbox = true;
+      continue;
+    }
+    if (arg.startsWith("--sandbox=")) {
+      sandbox = arg.slice("--sandbox=".length);
+      continue;
+    }
+    if (arg === "--no-sandbox") {
+      sandbox = false;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      console.error(`[render] unknown argument: ${arg}`);
+      printUsage(2);
+    }
+    positional.push(arg);
   }
-  projectId = projectId ?? positional[0] ?? null;
-  revisionId = revisionId ?? positional[1] ?? null;
-  if (!revisionId) revisionId = "revision-001";
-  return { projectId, revisionId, root, dataFile, suffix };
+  const remaining = [...positional];
+  if (projectId === null && remaining.length > 0) projectId = remaining.shift();
+  if (revisionId === null && remaining.length > 0) revisionId = remaining.shift();
+  if (remaining.length > 0) {
+    console.error(`[render] unexpected positional argument: ${remaining[0]}`);
+    printUsage(2);
+  }
+  if (revisionId === null) revisionId = "revision-001";
+  return { projectId, revisionId, root, dataFile, suffix, sandbox };
 }

@@ -32,8 +32,14 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
 
+import {
+  InputValidationError,
+  spawnToolSync,
+  validateBuildVersion,
+  validateSafePath,
+  validateVersionLine,
+} from "./lib/input-validation.mjs";
 import { installRoot, resolveWorkspace } from "./lib/workspace.mjs";
 import { classpathIsUsable, needsCompile, stampClasspath } from "./lib/probe-cache.mjs";
 import { readResolvedVersion } from "./lib/resolved-version.mjs";
@@ -70,16 +76,24 @@ function parseArgs(argv) {
     refresh: false,
     root: null,
   };
+  const requireValue = (flag, index) => {
+    const val = argv[index + 1];
+    if (val === undefined) {
+      process.stderr.write(`[probe] ${flag} requires a value\n`);
+      usage(2);
+    }
+    return val;
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "--help" || a === "-h") usage(0);
     else if (a === "--list") out.list = true;
     else if (a === "--refresh") out.refresh = true;
     else if (a === "--json") out.json = true;
-    else if (a === "--version" || a === "-v") out.version = argv[++i];
-    else if (a === "--build") out.build = argv[++i];
+    else if (a === "--version" || a === "-v") out.version = requireValue(a, i++);
+    else if (a === "--build") out.build = requireValue(a, i++);
     else if (a === "--pinned") out.pinned = true;
-    else if (a === "--root") out.root = argv[++i];
+    else if (a === "--root") out.root = requireValue(a, i++);
     else if (a.startsWith("--")) {
       process.stderr.write(`[probe] unknown argument: ${a}\n`);
       usage(2);
@@ -88,6 +102,17 @@ function parseArgs(argv) {
   if (!out.probe && !out.list) {
     process.stderr.write("[probe] a probe name or --list is required\n");
     usage(2);
+  }
+  try {
+    if (out.build !== null) validateBuildVersion(out.build, "--build");
+    if (out.version !== null) validateVersionLine(out.version, "--version");
+    if (out.root !== null) validateSafePath(out.root, { label: "--root" });
+  } catch (err) {
+    if (err instanceof InputValidationError) {
+      process.stderr.write(`[probe] ${err.message}\n`);
+      process.exit(2);
+    }
+    throw err;
   }
   return out;
 }
@@ -183,9 +208,19 @@ process.exit(result.status);
 
 // ----------------------------------------------------------------- running ---
 
+function safeSpawn(command, cmdArgs, options) {
+  try {
+    return spawnToolSync(command, cmdArgs, options);
+  } catch (err) {
+    if (err instanceof InputValidationError) {
+      process.stderr.write(`[probe] ${err.message}\n`);
+      process.exit(2);
+    }
+    throw err;
+  }
+}
+
 function run(probeArgs) {
-  const maven = process.platform === "win32" ? "mvn.cmd" : "mvn";
-  const shell = process.platform === "win32";
   const classesDir = path.join(projectDir, "target", "classes");
   const pomFile = path.join(projectDir, "pom.xml");
   const pinned = fs
@@ -197,6 +232,17 @@ function run(probeArgs) {
   // that true. Without the -D the pom's pin wins and the answer describes a
   // build the caller never asked about.
   const measuring = build?.version ?? pinned ?? null;
+  if (measuring) {
+    try {
+      validateBuildVersion(measuring, "build version");
+    } catch (err) {
+      if (err instanceof InputValidationError) {
+        process.stderr.write(`[probe] ${err.message}\n`);
+        process.exit(2);
+      }
+      throw err;
+    }
+  }
   const override =
     measuring && measuring !== pinned ? [`-Dgraphcompose.version=${measuring}`] : [];
 
@@ -224,15 +270,15 @@ function run(probeArgs) {
   if (args.refresh || buildChanged || needsCompile(path.join(projectDir, "src"), classesDir)) {
     // Compile separately, so a build failure is reported as one rather than
     // surfacing later as unparseable probe output.
-    const compile = spawnSync(maven, ["-q", "-B", ...override, "compile"], {
+    const compile = safeSpawn("mvn", ["-q", "-B", ...override, "compile"], {
       cwd: projectDir,
       encoding: "utf8",
-      shell,
     });
-    if (compile.status !== 0) {
+    if (compile.error || compile.status !== 0) {
       process.stderr.write(
         `[probe] the diagnostics project for ${version} does not compile against ` +
           `GraphCompose ${measuring ?? "its pinned version"}.\n` +
+          `${compile.error ? `${compile.error.message}\n` : ""}` +
           `${compile.stdout ?? ""}${compile.stderr ?? ""}`,
       );
       process.exit(1);
@@ -241,13 +287,15 @@ function run(probeArgs) {
   }
 
   if (args.refresh || buildChanged || !classpathIsUsable(classpathFile, pomFile)) {
-    const classpath = spawnSync(
-      maven,
+    const classpath = safeSpawn(
+      "mvn",
       ["-q", "-B", ...override, "dependency:build-classpath", `-Dmdep.outputFile=${classpathFile}`],
-      { cwd: projectDir, encoding: "utf8", shell },
+      { cwd: projectDir, encoding: "utf8" },
     );
-    if (classpath.status !== 0 || !fs.existsSync(classpathFile)) {
-      process.stderr.write("[probe] could not resolve the diagnostics classpath\n");
+    if (classpath.error || classpath.status !== 0 || !fs.existsSync(classpathFile)) {
+      process.stderr.write(
+        `[probe] could not resolve the diagnostics classpath${classpath.error ? `: ${classpath.error.message}` : ""}\n`,
+      );
       process.exit(1);
     }
     stampClasspath(classpathFile, pomFile);
@@ -259,11 +307,15 @@ function run(probeArgs) {
   // probe's answer is only true of the build that produced it, so the output
   // has to name the build actually on the classpath — not the pom's pin, which
   // is what it named while the two could differ without anyone noticing.
-  const java = spawnSync(
+  const java = safeSpawn(
     "java",
     [...(measuring ? [`-Dgraphcompose.version=${measuring}`] : []), "-cp", full, MAIN_CLASS, ...probeArgs],
     { cwd: projectDir, encoding: "utf8" },
   );
+  if (java.error) {
+    process.stderr.write(`[probe] failed to launch java: ${java.error.message}\n`);
+    process.exit(1);
+  }
   const raw = (java.stdout ?? "").trim();
   if (!raw) {
     process.stderr.write(`[probe] the probe printed nothing\n${java.stderr ?? ""}`);
