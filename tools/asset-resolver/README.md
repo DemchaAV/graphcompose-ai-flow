@@ -44,14 +44,22 @@ independently; nothing here removes the dependency.
 <revision>/assets/icons/*.svg     ← written by asset-resolver (vector, the normal case)
 <revision>/assets/icons/*.png     ← only where GraphCompose cannot draw the SVG
 <revision>/assets/fonts/*.ttf     ← written by asset-resolver (when downloads land)
-<revision>/assets-manifest.json   ← written by asset-resolver, read by Template Coder
+<revision>/assets/images/*        ← staged or verified when asset-request.json declares images[]
+<revision>/assets-manifest.json   ← written atomically & AJV-validated by asset-resolver, read by Template Coder
 ```
 
 The `assets-manifest.json` shape is pinned by
 [`schemas/assets-manifest.schema.json`](../../schemas/assets-manifest.schema.json)
-(JSON Schema 2020-12). The schema is enforced in CI by the
-`schema-validation` job — any drift between what asset-resolver
-writes and what Template Coder reads fails the build.
+(JSON Schema 2020-12). Before committing `assets-manifest.json`,
+[`src/manifest-writer.mjs`](src/manifest-writer.mjs) stages the formatted JSON
+to a unique sibling temporary file, parses and validates it through
+`tools/schema-validate` (AJV), and atomically renames it into place with
+Windows `EPERM`/`EACCES`/`EBUSY`/`ENOTEMPTY` retry backoff. Validation is
+fail-closed: if `tools/schema-validate` is not installed (`npm run setup`) or
+validation fails, the temporary file is removed and any existing
+`assets-manifest.json` is left untouched. The schema is also enforced in CI by
+the `schema-validation` job — any drift between what asset-resolver writes and
+what Template Coder reads fails the build.
 
 `asset-request.json` schema:
 
@@ -250,18 +258,42 @@ node tools\asset-resolver\src\cli.mjs `
   `resolved-version.json` above `--revision`, then the highest installed 2.2+
   pack).
 
+## Images (`images[]`)
+
+`asset-request.json` may include an optional `images` array for non-icon
+artwork (photographs, logos, signature scans). When `images` is non-empty, the
+resolver creates `<revision>/assets/images/` and checks each entry:
+
+- If the expected file already exists in `<revision>/assets/images/`, it logs
+  `ok`.
+- If a safe relative local path (`source`, `path`, or `file`) exists inside the
+  revision directory (or its project root when the revision lives under
+  `<project>/revisions/<id>`), it copies the file atomically into
+  `<revision>/assets/images/<safeFileName>` (rejecting path traversal,
+  backslashes, absolute paths, drive letters, and escaping symlinks).
+- Otherwise it logs actionable `manual_drop_required` guidance naming the
+  expected destination under `assets/images/`.
+
+To stay strictly compliant with `schemas/assets-manifest.schema.json`
+(`additionalProperties: false`), `assets-manifest.json` never adds an
+unschematized top-level `images` key.
+
 ## Failure mode
 
 The resolver is intentionally strict so the agent chain catches
 mistakes before they reach Template Coder. It fails (non-zero exit)
 when:
 
-- `asset-request.json` is missing, malformed, or has duplicate
-  tokens/roles
+- `asset-request.json` is missing, malformed, has duplicate
+  tokens/roles/image identifiers, or contains unsafe identifiers or paths
+  (path traversal `..`, `/`, `\`, colons/drive letters, NUL/control characters,
+  Windows reserved device names like `CON`/`NUL`/`COM1`, or malformed Iconify
+  `prefix:name` segments)
+- An unknown CLI flag is passed
 - An iconify HTTP call returns a non-2xx response or empty body
-- A font request asks for `graphcompose-bundled` but the family is not
-  in the bundled list
+- `tools/schema-validate` is not installed (`npm run setup`) or
+  `assets-manifest.json` fails AJV validation against
+  `schemas/assets-manifest.schema.json` (leaving any prior manifest untouched)
 
-A `manual_drop_required` font is NOT a failure — the manifest records
-the drop instruction and the Template Coder must include the manual
-registration block.
+A `manual_drop_required` font or image is NOT a failure — the resolver records
+or logs the drop instruction for the Template Coder.

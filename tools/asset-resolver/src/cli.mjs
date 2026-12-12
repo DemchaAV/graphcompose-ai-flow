@@ -10,69 +10,130 @@
  *
  * Reads asset-request.json, downloads icons from iconify.design into
  * <revision>/assets/icons/, validates fonts against the GraphCompose bundled
- * Google fonts list (or marks them for manual drop), and writes
- * <revision>/assets-manifest.json. The manifest is the only artifact the
- * Template Coder agent reads when wiring icons and fonts into the generated
- * template.
+ * Google fonts list (or marks them for manual drop), checks/stages optional
+ * images[] under <revision>/assets/images/, and atomically writes an
+ * AJV-validated <revision>/assets-manifest.json. The manifest is the only
+ * artifact the Template Coder agent reads when wiring icons and fonts into the
+ * generated template.
  */
 
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { readAssetRequest } from "./plan-reader.mjs";
+import {
+  assertPathInsideDir,
+  readAssetRequest,
+  validateFontRole,
+  validateIconSet,
+  validateRelativeAssetPath,
+  validateSafeToken,
+} from "./plan-reader.mjs";
 import { pickIcon, formatIconRef, rasterizeSvg } from "./iconify.mjs";
 import { cachedDownloadIconSvg } from "./icon-cache.mjs";
 import { checkSvgCompatibility } from "./svg-compat.mjs";
 import { loadBundledGoogleFamilies, resolveFontRole } from "./google-fonts.mjs";
 import { visualSelectIcon } from "./playwright-fallback.mjs";
+import { loadManifestValidator, writeFileAtomic, writeManifestAtomic } from "./manifest-writer.mjs";
 
 const SCRIPT = fileURLToPath(import.meta.url);
+const KNOWN_FLAGS = new Set(["revision", "request", "version", "skill-pack", "playwright"]);
+const SAFE_FORMAT_EXT_RE = /^[a-zA-Z0-9]{1,10}$/;
 
-main(process.argv.slice(2)).catch((error) => {
-  console.error(`[asset-resolver] ${error.message}`);
-  process.exitCode = 1;
-});
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  const invoked = path.resolve(process.argv[1]);
+  const self = path.resolve(SCRIPT);
+  if (invoked === self) return true;
+  try {
+    return fsSync.realpathSync(invoked) === fsSync.realpathSync(self);
+  } catch {
+    return false;
+  }
+}
 
-async function main(argv) {
+/**
+ * Run the asset-resolver CLI flow.
+ *
+ * Exported so tests can drive the full CLI in-process (e.g. injecting a
+ * manifest validator or icon fetcher). The real CLI entrypoint below calls
+ * `runCli(process.argv.slice(2))` with no overrides, always using real AJV
+ * fail-closed manifest validation.
+ *
+ * @param {string[]} argv
+ * @param {object} [deps]
+ * @returns {Promise<{ manifest: object, manifestPath: string, images: Array<object> }>}
+ */
+export async function runCli(argv, deps = {}) {
   const flags = parseFlags(argv);
   const revisionDir = path.resolve(requireFlag(flags, "revision"));
-  const requestPath = flags.request
-    ? path.resolve(flags.request)
+  const requestFlag = optionalValueFlag(flags, "request");
+  const versionFlag = optionalValueFlag(flags, "version");
+  const skillPackFlag = optionalValueFlag(flags, "skill-pack");
+  const requestPath = requestFlag !== undefined
+    ? path.resolve(requestFlag)
     : path.join(revisionDir, "asset-request.json");
 
-  const log = (message) => process.stdout.write(`[asset-resolver] ${message}\n`);
+  const log = deps.log ?? ((message) => process.stdout.write(`[asset-resolver] ${message}\n`));
+  const writeManifest = deps.writeManifest ?? writeManifestAtomic;
 
   log(`reading request: ${requestPath}`);
   const request = await readAssetRequest(requestPath);
-  log(`request: ${request.icons.length} icon(s), ${request.fonts.length} font role(s)`);
+  const imagesSuffix = request.images.length > 0 ? `, ${request.images.length} image(s)` : "";
+  log(`request: ${request.icons.length} icon(s), ${request.fonts.length} font role(s)${imagesSuffix}`);
+
+  // Fail closed before mutating revision directories or hitting Iconify HTTP if
+  // the shared AJV validator is missing or unusable.
+  const injectedValidator = deps.validateManifest ?? deps.manifestOptions?.validateManifest;
+  const resolvedValidator = deps.writeManifest !== undefined
+    ? injectedValidator
+    : (injectedValidator ?? (await loadManifestValidator(deps.manifestOptions)));
+  const manifestOptions = resolvedValidator !== undefined
+    ? { ...(deps.manifestOptions ?? {}), validateManifest: resolvedValidator }
+    : (deps.manifestOptions ?? {});
 
   const assetsDir = path.join(revisionDir, "assets");
   const iconsDir = path.join(assetsDir, "icons");
   const fontsDir = path.join(assetsDir, "fonts");
+  const imagesDir = path.join(assetsDir, "images");
   await fs.mkdir(iconsDir, { recursive: true });
   await fs.mkdir(fontsDir, { recursive: true });
+  await assertRealPathInsideDir(iconsDir, revisionDir, "icons output directory");
 
-  const versionFlag = optionalValueFlag(flags, "version");
-  const skillPackFlag = optionalValueFlag(flags, "skill-pack");
   const fontOptions = {
     revisionDir,
+    ...(deps.env !== undefined ? { env: deps.env } : {}),
     ...(versionFlag !== undefined ? { version: versionFlag } : {}),
     ...(skillPackFlag !== undefined ? { skillPack: skillPackFlag } : {}),
   };
-  const iconResults = await resolveIcons(request.icons, iconsDir, flags.playwright === true, log);
-  const fontResults = resolveFonts(request.fonts, log, fontOptions);
 
+  const iconResults = await resolveIcons(
+    request.icons,
+    iconsDir,
+    flags.playwright === true,
+    log,
+    deps,
+  );
+  const fontResults = resolveFonts(request.fonts, log, fontOptions);
+  const imageResults = request.images.length > 0
+    ? await resolveImages(request.images, revisionDir, imagesDir, log)
+    : [];
+
+  // Strict contract: schemas/assets-manifest.schema.json declares
+  // additionalProperties: false with only schemaVersion, generatedAt,
+  // revisionDir, icons, and fonts. Images are staged/verified under
+  // <revision>/assets/images/ without adding an unschematized top-level key.
   const manifest = {
     schemaVersion: "1.0.0",
     generatedAt: new Date().toISOString(),
-    revisionDir: path.relative(repoRoot(), revisionDir).split(path.sep).join("/"),
+    revisionDir: path.relative(repoRoot(), revisionDir).split(path.sep).join("/") || ".",
     icons: iconResults,
     fonts: fontResults,
   };
 
   const manifestPath = path.join(revisionDir, "assets-manifest.json");
-  await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+  await writeManifest(manifestPath, manifest, manifestOptions);
   log(`manifest written: ${manifestPath}`);
 
   // An icon can pass the compatibility check and still lose part of itself: the
@@ -100,16 +161,29 @@ async function main(argv) {
         rasterised.map(([token, icon]) => `${token} (${icon.fallbackReason})`).join("; "),
     );
   }
+
+  return { manifest, manifestPath, images: imageResults };
 }
 
-async function resolveIcons(iconRequests, iconsDir, useVisual, log) {
+async function resolveIcons(iconRequests, iconsDir, useVisual, log, deps = {}) {
+  const pickIconFn = deps.pickIcon ?? pickIcon;
+  const downloadSvgFn = deps.downloadIconSvg ?? cachedDownloadIconSvg;
+  const rasterizeSvgFn = deps.rasterizeSvg ?? rasterizeSvg;
+  const visualSelectFn = deps.visualSelectIcon ?? visualSelectIcon;
+
   const results = {};
   for (const iconRequest of iconRequests) {
-    log(`icon "${iconRequest.token}": resolving...`);
+    const token = validateSafeToken(iconRequest.token, "icon token");
+    if (iconRequest.iconSet !== undefined && iconRequest.iconSet !== null) {
+      validateIconSet(iconRequest.iconSet, `icon "${token}"`);
+    }
+
+    log(`icon "${token}": resolving...`);
     let visualHint;
     if (useVisual && iconRequest.visual) {
-      const visualResult = await visualSelectIcon(iconRequest, iconsDir, log);
+      const visualResult = await visualSelectFn(iconRequest, iconsDir, log);
       if (visualResult.enabled && visualResult.suggested) {
+        validateIconSet(visualResult.suggested, `icon "${token}" visual suggestion`);
         visualHint = visualResult.suggested;
       }
     }
@@ -117,14 +191,15 @@ async function resolveIcons(iconRequests, iconsDir, useVisual, log) {
     const lookupRequest = visualHint
       ? { ...iconRequest, iconSet: visualHint }
       : iconRequest;
-    const choice = await pickIcon(lookupRequest);
+    const choice = await pickIconFn(lookupRequest);
+    validateIconSet(`${choice.prefix}:${choice.name}`, `icon "${token}" picked iconSet`);
 
     // SVG first. GraphCompose draws vector icons directly through
     // SvgIcon.read(...), so rasterising by default threw away the scalable form
     // for every icon in order to survive the rare one it cannot parse. The
     // fallback is kept, and the reason it fired is recorded, because "why is
     // this one a PNG" is otherwise unanswerable later.
-    const svg = await cachedDownloadIconSvg(choice.prefix, choice.name, {
+    const svg = await downloadSvgFn(choice.prefix, choice.name, {
       color: iconRequest.color,
     }, { log: (line) => log(line) });
     const compatibility = checkSvgCompatibility(svg.toString("utf8"));
@@ -138,14 +213,18 @@ async function resolveIcons(iconRequests, iconsDir, useVisual, log) {
     } else {
       format = "png";
       fallbackReason = compatibility.reasons.join("; ");
-      bytes = await rasterizeSvg(svg, iconRequest.size ?? 64);
+      bytes = await rasterizeSvgFn(svg, iconRequest.size ?? 64);
     }
 
-    const fileName = `${iconRequest.token}.${format}`;
-    const filePath = path.join(iconsDir, fileName);
-    await fs.writeFile(filePath, bytes);
+    const fileName = `${token}.${format}`;
+    const filePath = assertPathInsideDir(
+      path.join(iconsDir, fileName),
+      iconsDir,
+      `icon "${token}" output path`,
+    );
+    await writeFileAtomic(filePath, bytes);
 
-    results[iconRequest.token] = {
+    results[token] = {
       iconSet: formatIconRef(choice.prefix, choice.name),
       prefix: choice.prefix,
       name: choice.name,
@@ -161,7 +240,7 @@ async function resolveIcons(iconRequests, iconsDir, useVisual, log) {
       droppedSvgContent: compatibility.droppedKinds.length ? compatibility.droppedKinds : null,
     };
     log(
-      `icon "${iconRequest.token}": ${choice.prefix}:${choice.name} (${choice.source}) -> ${fileName}`
+      `icon "${token}": ${choice.prefix}:${choice.name} (${choice.source}) -> ${fileName}`
       + (fallbackReason ? `  [rasterised: ${fallbackReason}]` : "")
       + (compatibility.droppedKinds.length ? `  [svg content dropped: ${compatibility.droppedKinds.join(", ")}]` : ""),
     );
@@ -174,6 +253,7 @@ function resolveFonts(fontRequests, log, options = {}) {
   const activePack = loadBundledGoogleFamilies(options);
   const results = {};
   for (const fontRequest of fontRequests) {
+    validateFontRole(fontRequest.role);
     const resolved = resolveFontRole(fontRequest, {
       ...options,
       bundledFamilies: activePack.families,
@@ -189,6 +269,196 @@ function resolveFonts(fontRequests, log, options = {}) {
   return results;
 }
 
+function inferProjectRoot(revisionDir) {
+  const resolvedRev = path.resolve(revisionDir);
+  const parent = path.dirname(resolvedRev);
+  if (path.basename(parent) !== "revisions") {
+    return null;
+  }
+  const projectRoot = path.dirname(parent);
+  if (projectRoot === path.dirname(projectRoot)) {
+    return null;
+  }
+  return projectRoot;
+}
+
+function deriveImageFileName(imageEntry, identifier, index) {
+  if (typeof imageEntry.file === "string") {
+    return validateSafeToken(path.posix.basename(imageEntry.file), `image #${index} filename`);
+  }
+  if (identifier !== null) {
+    const idExt = path.posix.extname(identifier);
+    if (!idExt) {
+      const sourcePath = typeof imageEntry.source === "string"
+        ? imageEntry.source
+        : (typeof imageEntry.path === "string" ? imageEntry.path : null);
+      const sourceExt = sourcePath ? path.posix.extname(sourcePath) : "";
+      if (sourceExt && sourceExt.length > 1) {
+        return validateSafeToken(`${identifier}${sourceExt}`, `image "${identifier}" filename`);
+      }
+      if (typeof imageEntry.format === "string" && SAFE_FORMAT_EXT_RE.test(imageEntry.format.trim())) {
+        return validateSafeToken(
+          `${identifier}.${imageEntry.format.trim().toLowerCase()}`,
+          `image "${identifier}" filename`,
+        );
+      }
+    }
+    return validateSafeToken(identifier, `image "${identifier}" filename`);
+  }
+  const fallbackPath = typeof imageEntry.path === "string"
+    ? imageEntry.path
+    : (typeof imageEntry.source === "string" ? imageEntry.source : null);
+  if (fallbackPath) {
+    return validateSafeToken(path.posix.basename(fallbackPath), `image #${index} filename`);
+  }
+  return `image-${index + 1}`;
+}
+
+async function assertRealPathInsideDir(targetPath, baseDir, label) {
+  const realBase = await fs.realpath(baseDir);
+  const realTarget = await fs.realpath(targetPath);
+  return assertPathInsideDir(realTarget, realBase, label);
+}
+
+async function inspectContainedFile(candidatePath, baseDir, label) {
+  let linkStat;
+  try {
+    linkStat = await fs.lstat(candidatePath);
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
+    throw err;
+  }
+
+  let resolvedRealPath;
+  try {
+    resolvedRealPath = await assertRealPathInsideDir(candidatePath, baseDir, label);
+  } catch (err) {
+    if (linkStat.isSymbolicLink()) {
+      throw new Error(`${label} "${candidatePath}" is a symlink escaping "${path.resolve(baseDir)}"`, { cause: err });
+    }
+    throw err;
+  }
+
+  const stat = await fs.stat(resolvedRealPath);
+  if (!stat.isFile()) {
+    return null;
+  }
+  return resolvedRealPath;
+}
+
+/**
+ * Verify or stage non-icon image entries under `<revision>/assets/images/`.
+ *
+ * Strictly contains all source lookups to `<revision>` (or its project root
+ * when the revision lives under `<project>/revisions/<id>`) and all writes to
+ * `<revision>/assets/images/`.
+ *
+ * @param {Array<Record<string, unknown>>} imageRequests
+ * @param {string} revisionDir
+ * @param {string} imagesDir
+ * @param {(message: string) => void} log
+ * @returns {Promise<Array<{ id: string, status: "ok"|"staged"|"manual_drop_required", file: string, source?: string }>>}
+ */
+export async function resolveImages(imageRequests, revisionDir, imagesDir, log) {
+  if (imageRequests.length === 0) return [];
+  await fs.mkdir(imagesDir, { recursive: true });
+  await assertRealPathInsideDir(imagesDir, revisionDir, "images output directory");
+
+  const projectRoot = inferProjectRoot(revisionDir);
+  const searchRoots = projectRoot ? [revisionDir, projectRoot] : [revisionDir];
+  const seenDestFiles = new Set();
+  const results = [];
+
+  for (let index = 0; index < imageRequests.length; index += 1) {
+    const imageEntry = imageRequests[index];
+    if (!imageEntry || typeof imageEntry !== "object" || Array.isArray(imageEntry)) {
+      throw new Error(`image entry #${index} must be an object`);
+    }
+    if (imageEntry.token !== undefined) {
+      validateSafeToken(imageEntry.token, `image #${index} token`);
+    }
+    if (imageEntry.id !== undefined) {
+      validateSafeToken(imageEntry.id, `image #${index} id`);
+    }
+    if (imageEntry.token === undefined && imageEntry.id === undefined && imageEntry.name !== undefined) {
+      validateSafeToken(imageEntry.name, `image #${index} name`);
+    }
+
+    const identifier = imageEntry.token ?? imageEntry.id ?? imageEntry.name ?? null;
+    const displayId = identifier ?? `image-${index + 1}`;
+    for (const pathField of ["file", "source", "path"]) {
+      if (imageEntry[pathField] !== undefined && imageEntry[pathField] !== null) {
+        validateRelativeAssetPath(imageEntry[pathField], `image "${displayId}" "${pathField}"`);
+      }
+    }
+
+    const safeFileName = deriveImageFileName(imageEntry, identifier, index);
+    const foldedDest = safeFileName.toLowerCase();
+    if (seenDestFiles.has(foldedDest)) {
+      throw new Error(`duplicate image destination filename "${safeFileName}" (entry "${displayId}")`);
+    }
+    seenDestFiles.add(foldedDest);
+    const destPath = assertPathInsideDir(
+      path.join(imagesDir, safeFileName),
+      imagesDir,
+      `image "${displayId}" destination path`,
+    );
+    const relativeDest = `assets/images/${safeFileName}`;
+
+    const existingDest = await inspectContainedFile(
+      destPath,
+      imagesDir,
+      `image "${displayId}" destination path`,
+    );
+    if (existingDest) {
+      log(`image "${displayId}": ok -> ${relativeDest}`);
+      results.push({ id: displayId, status: "ok", file: relativeDest });
+      continue;
+    }
+
+    const candidateRelPaths = [];
+    for (const pathField of ["source", "path", "file"]) {
+      const value = imageEntry[pathField];
+      if (typeof value === "string" && !candidateRelPaths.includes(value)) {
+        candidateRelPaths.push(value);
+      }
+    }
+
+    let stagedFrom = null;
+    for (const relPath of candidateRelPaths) {
+      for (const rootDir of searchRoots) {
+        const candidatePath = assertPathInsideDir(
+          path.resolve(rootDir, relPath),
+          rootDir,
+          `image "${displayId}" source path`,
+        );
+        const foundRealPath = await inspectContainedFile(
+          candidatePath,
+          rootDir,
+          `image "${displayId}" source path`,
+        );
+        if (foundRealPath) {
+          const bytes = await fs.readFile(foundRealPath);
+          await writeFileAtomic(destPath, bytes);
+          stagedFrom = relPath;
+          break;
+        }
+      }
+      if (stagedFrom !== null) break;
+    }
+
+    if (stagedFrom !== null) {
+      log(`image "${displayId}": staged from ${stagedFrom} -> ${relativeDest}`);
+      results.push({ id: displayId, status: "staged", source: stagedFrom, file: relativeDest });
+    } else {
+      log(`image "${displayId}": manual_drop_required - place artwork at ${relativeDest}`);
+      results.push({ id: displayId, status: "manual_drop_required", file: relativeDest });
+    }
+  }
+
+  return results;
+}
+
 function parseFlags(argv) {
   const flags = {};
   for (let index = 0; index < argv.length; index += 1) {
@@ -197,6 +467,13 @@ function parseFlags(argv) {
       throw new Error(`unexpected argument: ${token}`);
     }
     const name = token.slice(2);
+    if (!KNOWN_FLAGS.has(name)) {
+      throw new Error(`unknown flag: --${name}`);
+    }
+    if (name === "playwright") {
+      flags[name] = true;
+      continue;
+    }
     const next = argv[index + 1];
     if (next === undefined || next.startsWith("--")) {
       flags[name] = true;
@@ -227,4 +504,11 @@ function optionalValueFlag(flags, name) {
 
 function repoRoot() {
   return path.resolve(path.dirname(SCRIPT), "..", "..", "..");
+}
+
+if (isMainModule()) {
+  runCli(process.argv.slice(2)).catch((error) => {
+    console.error(`[asset-resolver] ${error.message}`);
+    process.exitCode = 1;
+  });
 }
