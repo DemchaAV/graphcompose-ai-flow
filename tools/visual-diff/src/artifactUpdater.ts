@@ -36,7 +36,8 @@ export interface VisualDiffStats {
   threshold: number;
   includeAA: boolean;
   /**
-   * SSIM over the downsampled, blurred luminance, with its own classification.
+   * SSIM over the downsampled, blurred luminance, with its own classification,
+   * plus additive CIE Lab ΔE / chroma difference metrics when available.
    * Optional so a stats file written before it existed still parses.
    */
   perceptual?: PerceptualResult;
@@ -162,6 +163,17 @@ export function renderClassificationMarkdown(stats: VisualDiffStats): string {
           ...(stats.perceptual.worstWindow
             ? [
                 `- worst window: ssim \`${stats.perceptual.worstWindow.ssim}\` at (${stats.perceptual.worstWindow.x}, ${stats.perceptual.worstWindow.y}), ${stats.perceptual.worstWindow.size}px`,
+              ]
+            : []),
+          ...(stats.perceptual.color
+            ? [
+                `- color deltaE2000: mean \`${stats.perceptual.color.meanDeltaE2000}\`, p95 \`${stats.perceptual.color.p95DeltaE2000}\`, max \`${stats.perceptual.color.maxDeltaE2000}\` (CIE76 mean \`${stats.perceptual.color.meanDeltaE76}\`, max \`${stats.perceptual.color.maxDeltaE76}\`)`,
+                `- chroma diff: mean \`${stats.perceptual.color.meanChromaDiff}\`, p95 \`${stats.perceptual.color.p95ChromaDiff}\`, max \`${stats.perceptual.color.maxChromaDiff}\``,
+                ...(stats.perceptual.color.worstWindow
+                  ? [
+                      `- worst color window: deltaE2000 \`${stats.perceptual.color.worstWindow.deltaE2000}\`, chroma diff \`${stats.perceptual.color.worstWindow.chromaDiff}\` at (${stats.perceptual.color.worstWindow.x}, ${stats.perceptual.color.worstWindow.y}), ${stats.perceptual.color.worstWindow.size}px`,
+                    ]
+                  : []),
               ]
             : []),
         ]
