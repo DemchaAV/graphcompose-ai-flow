@@ -3,12 +3,14 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { makeTempDir, rmrf } from './helpers.js';
 import {
+  InvalidRevisionIdError,
   canonicaliseArtifacts,
+  loadRevision,
   nextRevisionId,
   copyRevisionBody,
   formatRevisionId,
 } from '../src/revisionStore.js';
-import { revisionDirPath, revisionsDirPath } from '../src/paths.js';
+import { revisionDirPath, revisionFilePath, revisionsDirPath } from '../src/paths.js';
 
 let root: string;
 
@@ -122,4 +124,15 @@ describe('canonicaliseArtifacts', () => {
   it('survives a revision written before artifacts existed', () => {
     expect(canonicaliseArtifacts(undefined as never)).toEqual({});
   });
+});
+
+describe('revision id path validation', () => {
+  it.each(['../secret', '..\\secret', 'revision-001/../../etc', 'revision-1', 'foo', ''])(
+    'rejects invalid revision id "%s" in path helpers and loadRevision',
+    async (badId) => {
+      expect(() => revisionDirPath(root, badId)).toThrow(InvalidRevisionIdError);
+      expect(() => revisionFilePath(root, badId)).toThrow(InvalidRevisionIdError);
+      await expect(loadRevision(root, badId)).rejects.toThrow(InvalidRevisionIdError);
+    },
+  );
 });

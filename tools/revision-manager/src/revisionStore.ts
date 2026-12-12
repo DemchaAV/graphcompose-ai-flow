@@ -14,6 +14,10 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import {
+  REVISION_ID_RE,
+  InvalidRevisionIdError,
+  assertValidRevisionId,
+  isValidRevisionId,
   revisionDirPath,
   revisionFilePath,
   revisionsDirPath,
@@ -22,7 +26,7 @@ import { readJson, writeJsonAtomic, pathExists } from './json.js';
 import { CURRENT_SCHEMA_VERSION } from './types.js';
 import type { Revision } from './types.js';
 
-const REVISION_ID_RE = /^revision-(\d{3,})$/;
+export { REVISION_ID_RE, InvalidRevisionIdError, assertValidRevisionId, isValidRevisionId };
 
 export class RevisionNotFoundError extends Error {
   constructor(projectRoot: string, revisionId: string) {

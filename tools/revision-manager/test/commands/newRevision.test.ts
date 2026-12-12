@@ -3,8 +3,15 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { makeTempDir, rmrf } from '../helpers.js';
 import { runInit } from '../../src/commands/init.js';
-import { runNewRevision } from '../../src/commands/newRevision.js';
+import { isRenderArtifact, runNewRevision } from '../../src/commands/newRevision.js';
 import { loadProject } from '../../src/projectStore.js';
+import {
+  InvalidRevisionIdError,
+  RevisionNotFoundError,
+  listRevisions,
+  loadRevision,
+} from '../../src/revisionStore.js';
+import { REVISION_LOCK_FILE } from '../../src/lock.js';
 
 let cwdBackup: string;
 let root: string;
@@ -96,6 +103,7 @@ describe('new-revision', () => {
       'human-report.json',
       'quality-waiver.json',
       'harness-focus.json',
+      'handoff.json',
     ];
     for (const [rel, body] of Object.entries(sources)) {
       await fs.mkdir(path.dirname(path.join(dir, rel)), { recursive: true });
@@ -117,6 +125,8 @@ describe('new-revision', () => {
     for (const rel of artifacts) {
       await expect(fs.access(path.join(next, rel))).rejects.toThrow();
     }
+    // The attempts directory itself is skipped, not created empty.
+    await expect(fs.access(path.join(next, 'attempts'))).rejects.toThrow();
     // The child writes its own request and metadata rather than inheriting them.
     const req = await fs.readFile(path.join(next, 'user-request.md'), 'utf8');
     expect(req).toContain('second');
@@ -162,5 +172,84 @@ describe('new-revision', () => {
     await expect(
       fs.access(path.join(projectRoot, 'revisions', 'revision-002', 'cv-data.json')),
     ).rejects.toThrow();
+  });
+
+  it('rejects a nonexistent --base revision without creating directories or mutating template-project.json', async () => {
+    await runNewRevision(projectRoot, 'first');
+    const projBefore = await loadProject(projectRoot);
+    const revsBefore = await listRevisions(projectRoot);
+    const dirEntriesBefore = await fs.readdir(path.join(projectRoot, 'revisions'));
+
+    await expect(
+      runNewRevision(projectRoot, 'bad base', { base: 'revision-999' }),
+    ).rejects.toThrow(RevisionNotFoundError);
+
+    expect(await loadProject(projectRoot)).toEqual(projBefore);
+    expect(await listRevisions(projectRoot)).toEqual(revsBefore);
+    expect(await fs.readdir(path.join(projectRoot, 'revisions'))).toEqual(dirEntriesBefore);
+  });
+
+  it.each([
+    '../other',
+    '..\\other',
+    'revision-001/../../etc',
+    'revision-1',
+    'revision-001/sub',
+    'not-a-revision',
+    '',
+  ])(
+    'rejects malformed or path-traversal --base "%s" without side effects',
+    async (badBase) => {
+      await runNewRevision(projectRoot, 'first');
+      const projBefore = await loadProject(projectRoot);
+      const dirEntriesBefore = await fs.readdir(path.join(projectRoot, 'revisions'));
+
+      await expect(
+        runNewRevision(projectRoot, 'traversal attempt', { base: badBase }),
+      ).rejects.toThrow(InvalidRevisionIdError);
+
+      expect(await loadProject(projectRoot)).toEqual(projBefore);
+      expect(await fs.readdir(path.join(projectRoot, 'revisions'))).toEqual(dirEntriesBefore);
+    },
+  );
+
+  it('serializes concurrent runNewRevision calls into distinct sequential IDs', async () => {
+    const [a, b, c] = await Promise.all([
+      runNewRevision(projectRoot, 'concurrent A'),
+      runNewRevision(projectRoot, 'concurrent B'),
+      runNewRevision(projectRoot, 'concurrent C'),
+    ]);
+
+    const ids = [a.id, b.id, c.id].sort();
+    expect(ids).toEqual(['revision-001', 'revision-002', 'revision-003']);
+
+    // All three exist on disk with valid metadata and distinct requests.
+    const onDisk = await listRevisions(projectRoot);
+    expect(onDisk.map((r) => r.id)).toEqual(['revision-001', 'revision-002', 'revision-003']);
+    expect(onDisk.map((r) => r.userRequest).sort()).toEqual([
+      'concurrent A',
+      'concurrent B',
+      'concurrent C',
+    ]);
+    // Revision-002 and revision-003 chain off their predecessor.
+    expect((await loadRevision(projectRoot, 'revision-001')).parentRevisionId).toBeNull();
+    expect((await loadRevision(projectRoot, 'revision-002')).parentRevisionId).toBe('revision-001');
+    expect((await loadRevision(projectRoot, 'revision-003')).parentRevisionId).toBe('revision-002');
+
+    const project = await loadProject(projectRoot);
+    expect(project.currentDraftRevisionId).toBe('revision-003');
+    // Lock file cleaned up.
+    await expect(fs.access(path.join(projectRoot, REVISION_LOCK_FILE))).rejects.toThrow();
+  });
+
+  it('recognizes handoff.json and normalized relative paths in isRenderArtifact', () => {
+    expect(isRenderArtifact('handoff.json')).toBe(true);
+    expect(isRenderArtifact('./handoff.json')).toBe(true);
+    expect(isRenderArtifact('././handoff.json')).toBe(true);
+    expect(isRenderArtifact('visual-review.json')).toBe(true);
+    expect(isRenderArtifact('attempts')).toBe(true);
+    expect(isRenderArtifact('attempts\\001\\output.png')).toBe(true);
+    expect(isRenderArtifact('GeneratedCvTemplate.java')).toBe(false);
+    expect(isRenderArtifact('cv-data.json')).toBe(false);
   });
 });

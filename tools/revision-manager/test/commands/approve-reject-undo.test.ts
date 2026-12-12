@@ -112,6 +112,94 @@ describe('approve / reject / undo', () => {
     await expect(runUndo(projectRoot)).rejects.toThrow(/no parent/);
   });
 
+  it('undo skips render, review, and handoff artifacts, filters artifacts map, and writes fresh user-request.md', async () => {
+    await runNewRevision(projectRoot, 'first');
+    const rev1Dir = path.join(projectRoot, 'revisions', 'revision-001');
+    const sources: Record<string, string> = {
+      'generated-template.java': 'class V1 {}\n',
+      'cv-data.json': '{"name":"Ada"}\n',
+      'asset-request.json': '{"icons":[]}\n',
+      'assets-manifest.json': '{"resolved":[]}\n',
+      'visual-analysis.json': '{"pages":1}\n',
+      'architecture-plan.json': '{"sections":[]}\n',
+    };
+    const renderArtifacts = [
+      'output.pdf',
+      'output.png',
+      'diff.png',
+      'layout-snapshot.json',
+      'visual-diff-stats.json',
+      'visual-review.json',
+      'visual-review.md',
+      'handoff.json',
+      'render.log',
+      'attempts/001/output.png',
+    ];
+    for (const [rel, body] of Object.entries(sources)) {
+      await fs.writeFile(path.join(rev1Dir, rel), body, 'utf8');
+    }
+    for (const rel of renderArtifacts) {
+      await fs.mkdir(path.dirname(path.join(rev1Dir, rel)), { recursive: true });
+      await fs.writeFile(path.join(rev1Dir, rel), 'stale', 'utf8');
+    }
+
+    const rev1 = await loadRevision(projectRoot, 'revision-001');
+    await saveRevision(projectRoot, {
+      ...rev1,
+      artifacts: {
+        userRequest: 'user-request.md',
+        template: 'generated-template.java',
+        data: 'cv-data.json',
+        assetRequest: 'asset-request.json',
+        assetsManifest: 'assets-manifest.json',
+        visualAnalysis: 'visual-analysis.json',
+        architecturePlan: 'architecture-plan.json',
+        pdf: 'output.pdf',
+        preview: 'output.png',
+        layoutSnapshot: 'layout-snapshot.json',
+        visualReview: 'visual-review.md',
+        visualReviewJson: 'visual-review.json',
+        handoff: 'handoff.json',
+      },
+      pendingArtifacts: [],
+    });
+
+    await runNewRevision(projectRoot, 'second broken attempt');
+    await fs.writeFile(
+      path.join(projectRoot, 'revisions', 'revision-002', 'generated-template.java'),
+      'class V2Broken {}\n',
+      'utf8',
+    );
+
+    const undone = await runUndo(projectRoot);
+    const rev3Dir = path.join(projectRoot, 'revisions', undone.id);
+
+    // Source files carried forward from parent.
+    for (const [rel, body] of Object.entries(sources)) {
+      await expect(fs.readFile(path.join(rev3Dir, rel), 'utf8')).resolves.toBe(body);
+    }
+    // Render, review, and handoff artifacts excluded from disk.
+    for (const rel of renderArtifacts) {
+      await expect(fs.access(path.join(rev3Dir, rel))).rejects.toThrow();
+    }
+    // Fresh user-request.md written and recorded.
+    const reqBody = await fs.readFile(path.join(rev3Dir, 'user-request.md'), 'utf8');
+    expect(reqBody).toContain('undo: roll back to revision-001');
+    expect(reqBody).not.toContain('first');
+
+    // Artifacts map keeps sources and strips render/review/handoff entries.
+    expect(undone.artifacts).toEqual({
+      userRequest: 'user-request.md',
+      template: 'generated-template.java',
+      data: 'cv-data.json',
+      assetRequest: 'asset-request.json',
+      assetsManifest: 'assets-manifest.json',
+      visualAnalysis: 'visual-analysis.json',
+      architecturePlan: 'architecture-plan.json',
+    });
+    expect(undone.pendingArtifacts).toEqual(['output.pdf', 'output.png']);
+  });
+
   async function seedRevisionWithStatus(status: Exclude<RevisionStatus, 'DRAFT'>): Promise<string> {
     if (status === 'APPROVED') {
       const rev = await runNewRevision(projectRoot, 'to approve');

@@ -19,12 +19,16 @@ export class ProjectNotFoundError extends Error {
   }
 }
 
-export async function loadProject(projectRoot: string): Promise<TemplateProject> {
+export async function assertProjectExists(projectRoot: string): Promise<void> {
   const fp = projectFilePath(projectRoot);
   if (!(await pathExists(fp))) {
     throw new ProjectNotFoundError(projectRoot);
   }
-  return readJson<TemplateProject>(fp);
+}
+
+export async function loadProject(projectRoot: string): Promise<TemplateProject> {
+  await assertProjectExists(projectRoot);
+  return readJson<TemplateProject>(projectFilePath(projectRoot));
 }
 
 export async function saveProject(projectRoot: string, project: TemplateProject): Promise<void> {
