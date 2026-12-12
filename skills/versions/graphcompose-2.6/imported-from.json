@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "bundle": "graph-compose-knowledge-2.6.0.zip",
+  "sha256": "2f8c401985fbc3e1b0954d6c6095dc10e1e095d6dfca1b4070668ec91420f3a2",
+  "graphComposeVersion": "2.6.0",
+  "generator": "knowledge/tools/api-surface/extract-api.mjs",
+  "generatorVersion": "2.0.0",
+  "sourceCommit": "40957e172273bb10e6c6ef8780e199c6cf12871b",
+  "sourceDirty": false,
+  "files": [
+    "manifest.json",
+    "provenance.json",
+    "api/authoring.json",
+    "api/authoring.md",
+    "api/backends.json",
+    "api/backends.md",
+    "api/excluded.json",
+    "api/extension-spi.json",
+    "api/extension-spi.md",
+    "api/templates.json",
+    "api/templates.md",
+    "api/testing.json",
+    "api/testing.md",
+    "routing/tasks.json",
+    "claims/index.json"
+  ]
+}
