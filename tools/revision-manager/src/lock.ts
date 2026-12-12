@@ -24,6 +24,7 @@ const DEFAULT_MAX_DELAY_MS = 200;
 const DEFAULT_UNREADABLE_GRACE_MS = 200;
 const MAX_IMMEDIATE_RECLAIMS = 3;
 const MAX_TRANSIENT_OPEN_ERRORS = 8;
+const RELEASE_RETRY_DELAYS_MS: readonly number[] = [10, 25, 50, 100, 200, 400];
 const TRANSIENT_FS_CODES: ReadonlySet<string> = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
 export interface RevisionLockRecord {
@@ -46,7 +47,7 @@ export interface RevisionLockOptions {
   initialDelayMs?: number;
   /** Maximum retry backoff delay (ms). Default: 200. */
   maxDelayMs?: number;
-  /** Grace period (ms) before reclaiming a corrupt or persistently unreadable lock. Default: 200. */
+  /** Wall-clock grace period (ms) before reclaiming a persistently corrupt/empty lock. Default: 200. */
   unreadableGraceMs?: number;
   /** Override PID liveness check (primarily for deterministic tests). */
   isPidAlive?: (pid: number) => boolean;
@@ -112,7 +113,7 @@ function parseLockRecord(raw: string): RevisionLockRecord | null {
 type LockInspection =
   | { kind: 'gone' }
   | { kind: 'valid'; record: RevisionLockRecord; raw: string }
-  | { kind: 'corrupt'; raw: string; mtimeMs: number | null }
+  | { kind: 'corrupt'; raw: string }
   | { kind: 'read-error' };
 
 async function inspectLock(
@@ -125,24 +126,16 @@ async function inspectLock(
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | null)?.code;
     if (code === 'ENOENT') return { kind: 'gone' };
-    return { kind: 'read-error' };
+    if (isTransientFsError(err)) return { kind: 'read-error' };
+    // Non-transient errors (e.g. EISDIR, ELOOP) will not clear by waiting.
+    throw err;
   }
 
   const record = parseLockRecord(raw);
   if (record) {
     return { kind: 'valid', record, raw };
   }
-  const mtimeMs = await readMtimeMs(lockPath);
-  return { kind: 'corrupt', raw, mtimeMs };
-}
-
-async function readMtimeMs(filePath: string): Promise<number | null> {
-  try {
-    const stat = await fs.stat(filePath);
-    return stat.mtimeMs;
-  } catch {
-    return null;
-  }
+  return { kind: 'corrupt', raw };
 }
 
 type AcquireOutcome =
@@ -184,42 +177,34 @@ async function tryAcquireLock(
     if (!closed) {
       await fh.close().catch(() => undefined);
     }
-    await fs.unlink(lockPath).catch(() => undefined);
+    // Only unlink if the file was not already taken over by another live holder.
+    try {
+      const currentRaw = await fs.readFile(lockPath, 'utf8');
+      const parsed = parseLockRecord(currentRaw);
+      if (!parsed || (parsed.token === token && parsed.pid === process.pid)) {
+        await fs.unlink(lockPath).catch(() => undefined);
+      }
+    } catch {
+      await fs.unlink(lockPath).catch(() => undefined);
+    }
     throw err;
   }
 }
 
 async function reclaimStaleLock(
   lockPath: string,
-  expectedRaw: string | null,
+  expectedRaw: string,
   readFileFn: (p: string) => Promise<string>,
-  checkAlive: (pid: number) => boolean,
 ): Promise<boolean> {
-  // Re-verify the lock content before unlinking so two waiters racing to clean
-  // up a dead lock (or recovering from a transient read error) never unlink a
-  // fresh live lock written in between.
-  if (expectedRaw !== null) {
-    try {
-      const currentRaw = await readFileFn(lockPath);
-      if (currentRaw !== expectedRaw) return false;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code === 'ENOENT') return true;
-      return false;
-    }
-  } else {
-    try {
-      const currentRaw = await readFileFn(lockPath);
-      const parsed = parseLockRecord(currentRaw);
-      if (parsed && checkAlive(parsed.pid)) {
-        return false;
-      }
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code === 'ENOENT') return true;
-      // Still unreadable after the full observation grace period: fall through
-      // to unlink attempt.
-    }
+  // Re-verify the exact lock content before unlinking so two waiters racing to
+  // clean up a dead or corrupt lock never unlink a fresh live lock written in
+  // between.
+  try {
+    const currentRaw = await readFileFn(lockPath);
+    if (currentRaw !== expectedRaw) return false;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return code === 'ENOENT';
   }
   try {
     await fs.unlink(lockPath);
@@ -231,7 +216,6 @@ async function reclaimStaleLock(
 }
 
 async function releaseLock(lockPath: string, token: string): Promise<void> {
-  const retryDelays = [5, 15, 40, 100];
   for (let attempt = 0; ; attempt += 1) {
     try {
       const raw = await fs.readFile(lockPath, 'utf8');
@@ -244,8 +228,8 @@ async function releaseLock(lockPath: string, token: string): Promise<void> {
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | null)?.code;
       if (code === 'ENOENT') return;
-      if (!isTransientFsError(err) || attempt >= retryDelays.length) return;
-      await sleep(retryDelays[attempt]!);
+      if (!isTransientFsError(err) || attempt >= RELEASE_RETRY_DELAYS_MS.length) return;
+      await sleep(RELEASE_RETRY_DELAYS_MS[attempt]!);
     }
   }
 }
@@ -273,9 +257,11 @@ export async function withProjectRevisionLock<T>(
   const deadline = Date.now() + timeoutMs;
   let delayMs = initialDelayMs;
   let lastHolder: RevisionLockRecord | null = null;
-  let firstUnreadableAt: number | null = null;
+  let firstCorruptAt: number | null = null;
+  let lastCorruptRaw: string | null = null;
   let reclaimAttempts = 0;
   let transientOpenErrors = 0;
+  let consecutiveGone = 0;
 
   while (true) {
     const outcome = await tryAcquireLock(lockPath, token, openExclusiveFn);
@@ -296,23 +282,25 @@ export async function withProjectRevisionLock<T>(
     transientOpenErrors = 0;
     const inspection = await inspectLock(lockPath, readFileFn);
     if (inspection.kind === 'gone') {
-      firstUnreadableAt = null;
+      firstCorruptAt = null;
+      lastCorruptRaw = null;
+      consecutiveGone += 1;
       if (Date.now() >= deadline) {
         throw new RevisionLockTimeoutError(lockPath, timeoutMs, lastHolder);
       }
-      continue;
+      if (consecutiveGone <= MAX_IMMEDIATE_RECLAIMS) {
+        continue;
+      }
+    } else {
+      consecutiveGone = 0;
     }
 
     if (inspection.kind === 'valid') {
-      firstUnreadableAt = null;
+      firstCorruptAt = null;
+      lastCorruptRaw = null;
       lastHolder = inspection.record;
       if (!checkAlive(inspection.record.pid)) {
-        const reclaimed = await reclaimStaleLock(
-          lockPath,
-          inspection.raw,
-          readFileFn,
-          checkAlive,
-        );
+        const reclaimed = await reclaimStaleLock(lockPath, inspection.raw, readFileFn);
         reclaimAttempts += 1;
         if (reclaimed && reclaimAttempts <= MAX_IMMEDIATE_RECLAIMS) {
           continue;
@@ -321,37 +309,27 @@ export async function withProjectRevisionLock<T>(
     } else if (inspection.kind === 'corrupt') {
       lastHolder = null;
       const now = Date.now();
-      if (firstUnreadableAt === null) firstUnreadableAt = now;
-      const observedMs = now - firstUnreadableAt;
-      const mtimeAgeMs = inspection.mtimeMs !== null ? now - inspection.mtimeMs : 0;
-      if (observedMs >= unreadableGraceMs || mtimeAgeMs >= unreadableGraceMs) {
-        const reclaimed = await reclaimStaleLock(
-          lockPath,
-          inspection.raw,
-          readFileFn,
-          checkAlive,
-        );
-        firstUnreadableAt = null;
+      if (firstCorruptAt === null || lastCorruptRaw !== inspection.raw) {
+        firstCorruptAt = now;
+        lastCorruptRaw = inspection.raw;
+      }
+      // Require full wall-clock observation of the same corrupt payload rather
+      // than trusting filesystem mtime (which can be coarse or skewed).
+      if (now - firstCorruptAt >= unreadableGraceMs) {
+        const reclaimed = await reclaimStaleLock(lockPath, inspection.raw, readFileFn);
+        firstCorruptAt = null;
+        lastCorruptRaw = null;
         reclaimAttempts += 1;
         if (reclaimed && reclaimAttempts <= MAX_IMMEDIATE_RECLAIMS) {
           continue;
         }
       }
-    } else {
-      // Transient read error (e.g. Windows EBUSY/EACCES/EPERM): never use file
-      // mtime to short-circuit the grace period, because a healthy lock older
-      // than unreadableGraceMs would be falsely unlinked on a single read glitch.
-      const now = Date.now();
-      if (firstUnreadableAt === null) firstUnreadableAt = now;
-      const observedMs = now - firstUnreadableAt;
-      if (observedMs >= unreadableGraceMs) {
-        const reclaimed = await reclaimStaleLock(lockPath, null, readFileFn, checkAlive);
-        firstUnreadableAt = null;
-        reclaimAttempts += 1;
-        if (reclaimed && reclaimAttempts <= MAX_IMMEDIATE_RECLAIMS) {
-          continue;
-        }
-      }
+    } else if (inspection.kind === 'read-error') {
+      // Transient EBUSY/EACCES/EPERM on readFile (e.g. Windows AV scanner or
+      // cross-user lock): never unlink an unreadable file whose PID could not
+      // be verified dead; keep backing off until readable or deadline expires.
+      firstCorruptAt = null;
+      lastCorruptRaw = null;
     }
 
     const remaining = deadline - Date.now();

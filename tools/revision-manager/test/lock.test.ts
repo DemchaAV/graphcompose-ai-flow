@@ -174,7 +174,7 @@ describe('withProjectRevisionLock', () => {
     await expect(fs.readFile(lockPath, 'utf8')).resolves.toBe(livePayload);
   });
 
-  it('does not unlink a live lock older than unreadableGraceMs on a single transient readFile error', async () => {
+  it('does not unlink a live lock when readFile persistently returns transient EBUSY past unreadableGraceMs', async () => {
     const lockPath = path.join(root, REVISION_LOCK_FILE);
     const livePayload = JSON.stringify({
       pid: process.pid,
@@ -189,25 +189,73 @@ describe('withProjectRevisionLock', () => {
     let readCalls = 0;
     await expect(
       withProjectRevisionLock(root, async () => 'broke-mutex', {
-        unreadableGraceMs: 50,
-        timeoutMs: 90,
+        unreadableGraceMs: 30,
+        timeoutMs: 120,
         initialDelayMs: 10,
         fsHooks: {
-          readFile: async (p) => {
+          readFile: async () => {
             readCalls += 1;
-            if (readCalls === 1) {
-              const err = new Error('transient sharing violation') as NodeJS.ErrnoException;
-              err.code = 'EBUSY';
-              throw err;
-            }
-            return fs.readFile(p, 'utf8');
+            const err = new Error('persistent sharing violation') as NodeJS.ErrnoException;
+            err.code = 'EBUSY';
+            throw err;
           },
         },
       }),
     ).rejects.toThrow(RevisionLockTimeoutError);
 
-    expect(readCalls).toBeGreaterThanOrEqual(2);
-    // Live holder's lock was NOT unlinked by the transient read glitch.
+    expect(readCalls).toBeGreaterThanOrEqual(3);
+    // Live holder's lock was NOT unlinked even though EBUSY lasted past unreadableGraceMs.
+    await expect(fs.readFile(lockPath, 'utf8')).resolves.toBe(livePayload);
+  });
+
+  it('surfaces non-transient readFile errors immediately instead of waiting for timeoutMs', async () => {
+    const lockPath = path.join(root, REVISION_LOCK_FILE);
+    await fs.writeFile(lockPath, 'placeholder', 'utf8');
+
+    let readCalls = 0;
+    await expect(
+      withProjectRevisionLock(root, async () => 'never', {
+        timeoutMs: 5_000,
+        fsHooks: {
+          readFile: async () => {
+            readCalls += 1;
+            const err = new Error('illegal operation on a directory') as NodeJS.ErrnoException;
+            err.code = 'EISDIR';
+            throw err;
+          },
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'EISDIR' });
+    expect(readCalls).toBe(1);
+  });
+
+  it('does not bypass unreadableGraceMs using file mtime on an empty/corrupt lock', async () => {
+    const lockPath = path.join(root, REVISION_LOCK_FILE);
+    await fs.writeFile(lockPath, '', 'utf8');
+    // Simulate a coarse-mtime filesystem where a freshly created 0-byte lock has
+    // an mtime older than unreadableGraceMs.
+    const skewedTime = new Date(Date.now() - 5_000);
+    await fs.utimes(lockPath, skewedTime, skewedTime);
+
+    const livePayload = JSON.stringify({
+      pid: process.pid,
+      token: 'coarse-mtime-holder',
+      createdAt: new Date().toISOString(),
+    });
+    const writer = (async () => {
+      await delay(25);
+      await fs.writeFile(lockPath, livePayload, 'utf8');
+    })();
+
+    await expect(
+      withProjectRevisionLock(root, async () => 'stole-lock', {
+        unreadableGraceMs: 250,
+        timeoutMs: 120,
+        initialDelayMs: 10,
+      }),
+    ).rejects.toThrow(RevisionLockTimeoutError);
+
+    await writer;
     await expect(fs.readFile(lockPath, 'utf8')).resolves.toBe(livePayload);
   });
 

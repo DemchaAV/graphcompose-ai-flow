@@ -141,6 +141,9 @@ export async function runNewRevision(
     const id = await nextRevisionId(projectRoot);
     const parent =
       options.base ?? project.currentDraftRevisionId ?? project.currentApprovedRevisionId ?? null;
+    if (parent !== null) {
+      assertValidRevisionId(parent);
+    }
 
     const dir = revisionDirPath(projectRoot, id);
     await fs.mkdir(dir, { recursive: true });
