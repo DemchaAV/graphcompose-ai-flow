@@ -18,9 +18,21 @@
 
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { loadProject, saveProject, nowIso, touchProject } from '../projectStore.js';
-import { copyRevisionBody, nextRevisionId, saveRevision } from '../revisionStore.js';
-import { revisionDirPath } from '../paths.js';
+import {
+  assertProjectExists,
+  loadProject,
+  saveProject,
+  nowIso,
+  touchProject,
+} from '../projectStore.js';
+import {
+  copyRevisionBody,
+  loadRevision,
+  nextRevisionId,
+  saveRevision,
+} from '../revisionStore.js';
+import { assertValidRevisionId, revisionDirPath } from '../paths.js';
+import { withProjectRevisionLock } from '../lock.js';
 import type { Revision } from '../types.js';
 
 export interface NewRevisionOptions {
@@ -53,10 +65,12 @@ export function reportIdFrom(quote: string): string {
 }
 
 /**
- * Files a render or a review writes into a revision. They are about the
- * parent's render, so they never travel to a child: a copied `visual-review.json`
- * would make the render runtime refuse the child as "already judged", and a
- * copied `visual-diff-stats.json` would make it look measured.
+ * Files a render, review, or discovery handoff writes into a revision. They
+ * describe the parent's render or handoff generation, so they never travel to
+ * a child: a copied `visual-review.json` would make the render runtime refuse
+ * the child as "already judged", a copied `visual-diff-stats.json` would make
+ * it look measured, and a copied `handoff.json` would carry stale hashes and
+ * boundary state.
  */
 export const RENDER_ARTIFACT_PATTERNS: readonly RegExp[] = [
   /^output[^/\\]*\.(pdf|png)$/i, // output.pdf, output.png, output-debug.*, output-page-N.png, output-overflow.*
@@ -73,13 +87,32 @@ export const RENDER_ARTIFACT_PATTERNS: readonly RegExp[] = [
   /^human-report\.json$/i, // a report is made against one revision; iterate-status carries it forward itself
   /^quality-waiver\.json$/i, // a waiver is a decision about one revision's code, never inherited
   /^harness-focus\.json$/i, // the harness's focus for one measured render; the next pass writes its own
+  /^handoff\.json$/i, // discovery/authoring handoff hashes and boundary crossings belong to one revision
   /^attempts\.json$/i, // every render-and-diff run on the parent, recorded by the harness
-  /^attempts[/\\]/i, // in-revision render attempts, when a loop records them
+  /^attempts(?:[/\\]|$)/i, // in-revision render attempts directory and contents
 ];
 
 export function isRenderArtifact(relativePath: string): boolean {
-  const rel = relativePath.replace(/\\/g, '/');
+  const rel = relativePath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
   return RENDER_ARTIFACT_PATTERNS.some((pattern) => pattern.test(rel));
+}
+
+/**
+ * Filter a revision's `artifacts` map down to source artifacts only, dropping
+ * any entry whose filename matches `isRenderArtifact` (renders, reviews,
+ * handoffs, user-request.md, etc.) so a fresh DRAFT never claims parent render
+ * or review outputs.
+ */
+export function filterSourceArtifacts(
+  artifacts: Revision['artifacts'] | undefined,
+): Revision['artifacts'] {
+  const out: Revision['artifacts'] = {};
+  for (const [label, file] of Object.entries(artifacts ?? {})) {
+    if (typeof file !== 'string' || file.length === 0) continue;
+    if (isRenderArtifact(file)) continue;
+    out[label] = file;
+  }
+  return out;
 }
 
 export interface NewRevisionResult extends Revision {
@@ -95,57 +128,72 @@ export async function runNewRevision(
   if (!message || message.trim().length === 0) {
     throw new Error('a non-empty message is required');
   }
-  const project = await loadProject(projectRoot);
-  const id = await nextRevisionId(projectRoot);
-  const parent =
-    options.base ?? project.currentDraftRevisionId ?? project.currentApprovedRevisionId ?? null;
-
-  const dir = revisionDirPath(projectRoot, id);
-  await fs.mkdir(dir, { recursive: true });
-
-  // Sources travel; render and review artifacts do not (see the file header).
-  const copiedFiles =
-    parent && !options.empty
-      ? await copyRevisionBody(projectRoot, parent, id, { skip: isRenderArtifact })
-      : [];
-
-  const revision: Revision = {
-    id,
-    parentRevisionId: parent,
-    status: 'DRAFT',
-    userRequest: message,
-    targetGraphComposeVersion: project.targetGraphComposeVersion,
-    skillPack: project.skillPack,
-    createdAt: nowIso(),
-    artifacts: {
-      userRequest: 'user-request.md',
-    },
-    pendingArtifacts: ['output.pdf', 'output.png'],
-  };
-
-  await fs.writeFile(path.join(dir, 'user-request.md'), buildUserRequestBody(message), 'utf8');
-  if (options.report && options.report.trim().length > 0) {
-    const report = {
-      schemaVersion: 1,
-      id: options.reportId ?? reportIdFrom(options.report),
-      quote: options.report.trim(),
-      reportedAt: nowIso(),
-      addressed: false,
-      $comment:
-        'What the user said looks wrong, verbatim. iterate-status keeps it in front of every ' +
-        'measured mismatch until a visual-review.json sets humanReportedMismatch.addressed: true ' +
-        'for this id.',
-    };
-    await fs.writeFile(path.join(dir, HUMAN_REPORT_FILE), `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+  if (options.base !== undefined) {
+    assertValidRevisionId(options.base);
   }
-  await saveRevision(projectRoot, revision);
+  await assertProjectExists(projectRoot);
 
-  const updated = touchProject({ ...project, currentDraftRevisionId: id });
-  await saveProject(projectRoot, updated);
-  return { ...revision, copiedFiles };
+  return withProjectRevisionLock(projectRoot, async () => {
+    const project = await loadProject(projectRoot);
+    if (options.base !== undefined) {
+      await loadRevision(projectRoot, options.base);
+    }
+    const id = await nextRevisionId(projectRoot);
+    const parent =
+      options.base ?? project.currentDraftRevisionId ?? project.currentApprovedRevisionId ?? null;
+
+    const dir = revisionDirPath(projectRoot, id);
+    await fs.mkdir(dir, { recursive: true });
+
+    // Sources travel; render and review artifacts do not (see the file header).
+    const copiedFiles =
+      parent && !options.empty
+        ? await copyRevisionBody(projectRoot, parent, id, { skip: isRenderArtifact })
+        : [];
+
+    const stamp = nowIso();
+    const revision: Revision = {
+      id,
+      parentRevisionId: parent,
+      status: 'DRAFT',
+      userRequest: message,
+      targetGraphComposeVersion: project.targetGraphComposeVersion,
+      skillPack: project.skillPack,
+      createdAt: stamp,
+      artifacts: {
+        userRequest: 'user-request.md',
+      },
+      pendingArtifacts: ['output.pdf', 'output.png'],
+    };
+
+    await fs.writeFile(path.join(dir, 'user-request.md'), buildUserRequestBody(message), 'utf8');
+    if (options.report && options.report.trim().length > 0) {
+      const report = {
+        schemaVersion: 1,
+        id: options.reportId ?? reportIdFrom(options.report),
+        quote: options.report.trim(),
+        reportedAt: stamp,
+        addressed: false,
+        $comment:
+          'What the user said looks wrong, verbatim. iterate-status keeps it in front of every ' +
+          'measured mismatch until a visual-review.json sets humanReportedMismatch.addressed: true ' +
+          'for this id.',
+      };
+      await fs.writeFile(
+        path.join(dir, HUMAN_REPORT_FILE),
+        `${JSON.stringify(report, null, 2)}\n`,
+        'utf8',
+      );
+    }
+    await saveRevision(projectRoot, revision);
+
+    const updated = touchProject({ ...project, currentDraftRevisionId: id });
+    await saveProject(projectRoot, updated);
+    return { ...revision, copiedFiles };
+  });
 }
 
-function buildUserRequestBody(message: string): string {
+export function buildUserRequestBody(message: string): string {
   const trimmed = message.trim();
   return `# User request\n\n${trimmed}\n`;
 }
