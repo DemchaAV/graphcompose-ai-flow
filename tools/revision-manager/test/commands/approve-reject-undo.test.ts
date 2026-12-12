@@ -7,8 +7,11 @@ import { runNewRevision } from '../../src/commands/newRevision.js';
 import { runApprove } from '../../src/commands/approve.js';
 import { runReject } from '../../src/commands/reject.js';
 import { runUndo } from '../../src/commands/undo.js';
-import { loadProject } from '../../src/projectStore.js';
-import { loadRevision } from '../../src/revisionStore.js';
+import { runFail } from '../../src/commands/fail.js';
+import { loadProject, saveProject } from '../../src/projectStore.js';
+import { listRevisions, loadRevision, saveRevision } from '../../src/revisionStore.js';
+import { InvalidTransitionError } from '../../src/transitions.js';
+import type { RevisionStatus } from '../../src/types.js';
 
 let cwdBackup: string;
 let root: string;
@@ -87,10 +90,13 @@ describe('approve / reject / undo', () => {
     expect(undone.status).toBe('DRAFT');
     expect(undone.userRequest).toBe('undo: roll back to revision-001');
 
-    // revision-002 must have been superseded, and revision-003 must hold
-    // revision-001's body.
+    // revision-002 must have been superseded with schema-required metadata
+    // matching revision-003, and revision-003 must hold revision-001's body.
     const rev2 = await loadRevision(projectRoot, 'revision-002');
     expect(rev2.status).toBe('SUPERSEDED');
+    expect(rev2.supersededBy).toBe(undone.id);
+    expect(rev2.supersededAt).toBe(undone.createdAt);
+    expect(new Date(rev2.supersededAt as string).toString()).not.toBe('Invalid Date');
     const copiedBody = await fs.readFile(
       path.join(projectRoot, 'revisions', 'revision-003', 'generated-template.java'),
       'utf8',
@@ -105,4 +111,136 @@ describe('approve / reject / undo', () => {
     await runNewRevision(projectRoot, 'first');
     await expect(runUndo(projectRoot)).rejects.toThrow(/no parent/);
   });
+
+  async function seedRevisionWithStatus(status: Exclude<RevisionStatus, 'DRAFT'>): Promise<string> {
+    if (status === 'APPROVED') {
+      const rev = await runNewRevision(projectRoot, 'to approve');
+      await runApprove(projectRoot, rev.id);
+      return rev.id;
+    }
+    if (status === 'REJECTED') {
+      const rev = await runNewRevision(projectRoot, 'to reject');
+      await runReject(projectRoot, rev.id);
+      return rev.id;
+    }
+    if (status === 'SUPERSEDED') {
+      const first = await runNewRevision(projectRoot, 'first approved');
+      await runApprove(projectRoot, first.id);
+      const second = await runNewRevision(projectRoot, 'second approved');
+      await runApprove(projectRoot, second.id);
+      return first.id;
+    }
+    if (status === 'FAILED') {
+      const rev = await runNewRevision(projectRoot, 'to fail');
+      await runFail(projectRoot, rev.id, 'compile error', { category: 'BUILD_FAILED' });
+      return rev.id;
+    }
+    // REVERTED: orchestrator tombstone status
+    const rev = await runNewRevision(projectRoot, 'to revert');
+    await saveRevision(projectRoot, { ...rev, status: 'REVERTED' });
+    const proj = await loadProject(projectRoot);
+    await saveProject(projectRoot, { ...proj, currentDraftRevisionId: null });
+    return rev.id;
+  }
+
+  const NON_DRAFT_STATUSES: ReadonlyArray<Exclude<RevisionStatus, 'DRAFT'>> = [
+    'APPROVED',
+    'REJECTED',
+    'SUPERSEDED',
+    'FAILED',
+    'REVERTED',
+  ];
+
+  it.each(NON_DRAFT_STATUSES)(
+    'approve refuses %s revisions and leaves on-disk state untouched',
+    async (status) => {
+      // Keep an existing APPROVED revision in the project when testing non-APPROVED
+      // targets to verify that a refused approve never supersedes it.
+      if (status !== 'APPROVED' && status !== 'SUPERSEDED') {
+        const baseline = await runNewRevision(projectRoot, 'baseline approved');
+        await runApprove(projectRoot, baseline.id);
+      }
+
+      const targetId = await seedRevisionWithStatus(status);
+      const revBefore = await loadRevision(projectRoot, targetId);
+      const projBefore = await loadProject(projectRoot);
+      const existingApprovedId =
+        projBefore.currentApprovedRevisionId && projBefore.currentApprovedRevisionId !== targetId
+          ? projBefore.currentApprovedRevisionId
+          : null;
+      const approvedBefore = existingApprovedId
+        ? await loadRevision(projectRoot, existingApprovedId)
+        : null;
+
+      await expect(runApprove(projectRoot, targetId)).rejects.toThrow(InvalidTransitionError);
+      await expect(runApprove(projectRoot, targetId)).rejects.toThrow(
+        new RegExp(`${status} -> APPROVED`),
+      );
+
+      expect(await loadRevision(projectRoot, targetId)).toEqual(revBefore);
+      expect(await loadProject(projectRoot)).toEqual(projBefore);
+      if (existingApprovedId && approvedBefore) {
+        expect(await loadRevision(projectRoot, existingApprovedId)).toEqual(approvedBefore);
+      }
+    },
+  );
+
+  it('reject refuses an APPROVED revision and leaves status and currentApprovedRevisionId untouched', async () => {
+    await runNewRevision(projectRoot, 'first');
+    await runApprove(projectRoot);
+    const revBefore = await loadRevision(projectRoot, 'revision-001');
+    const projBefore = await loadProject(projectRoot);
+
+    await expect(runReject(projectRoot, 'revision-001')).rejects.toThrow(InvalidTransitionError);
+    await expect(runReject(projectRoot, 'revision-001')).rejects.toThrow(/APPROVED/);
+
+    const revAfter = await loadRevision(projectRoot, 'revision-001');
+    const projAfter = await loadProject(projectRoot);
+    expect(revAfter).toEqual(revBefore);
+    expect(revAfter.status).toBe('APPROVED');
+    expect(projAfter).toEqual(projBefore);
+    expect(projAfter.currentApprovedRevisionId).toBe('revision-001');
+  });
+
+  it.each(['REJECTED', 'SUPERSEDED', 'FAILED', 'REVERTED'] as const)(
+    'reject refuses terminal %s revisions and leaves on-disk state untouched',
+    async (status) => {
+      const targetId = await seedRevisionWithStatus(status);
+      const revBefore = await loadRevision(projectRoot, targetId);
+      const projBefore = await loadProject(projectRoot);
+
+      await expect(runReject(projectRoot, targetId)).rejects.toThrow(InvalidTransitionError);
+      await expect(runReject(projectRoot, targetId)).rejects.toThrow(
+        new RegExp(`${status} -> REJECTED`),
+      );
+
+      expect(await loadRevision(projectRoot, targetId)).toEqual(revBefore);
+      expect(await loadProject(projectRoot)).toEqual(projBefore);
+    },
+  );
+
+  it.each(NON_DRAFT_STATUSES)(
+    'undo refuses when currentDraftRevisionId points to a %s revision',
+    async (status) => {
+      // Ensure the target revision also has a parent so the status check is
+      // what rejects the undo, not the missing-parent check.
+      await runNewRevision(projectRoot, 'root parent');
+      const targetId = await seedRevisionWithStatus(status);
+      const proj = await loadProject(projectRoot);
+      await saveProject(projectRoot, { ...proj, currentDraftRevisionId: targetId });
+
+      const revBefore = await loadRevision(projectRoot, targetId);
+      const projBefore = await loadProject(projectRoot);
+      const countBefore = (await listRevisions(projectRoot)).length;
+
+      await expect(runUndo(projectRoot)).rejects.toThrow(InvalidTransitionError);
+      await expect(runUndo(projectRoot)).rejects.toThrow(
+        new RegExp(`${status} -> SUPERSEDED`),
+      );
+
+      expect(await loadRevision(projectRoot, targetId)).toEqual(revBefore);
+      expect(await loadProject(projectRoot)).toEqual(projBefore);
+      expect((await listRevisions(projectRoot)).length).toBe(countBefore);
+    },
+  );
 });

@@ -131,7 +131,7 @@ export interface Revision {
   schemaVersion?: number;
   /** ISO 8601 timestamp written by approve when status flips to APPROVED. */
   approvedAt?: string;
-  /** ISO 8601 timestamp written by approve when status flips to SUPERSEDED. */
+  /** ISO 8601 timestamp written when status flips to SUPERSEDED (approve or undo). */
   supersededAt?: string;
   /** Revision ID that superseded this one. */
   supersededBy?: string;
