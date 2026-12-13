@@ -89,8 +89,13 @@ export class AtomicReplaceError extends Error {
 const TRANSIENT = new Set(["EPERM", "EACCES", "EBUSY", "ENOTEMPTY"]);
 const RETRY_DELAYS_MS = [5, 15, 40, 100, 250, 500, 1000, 1500, 1500];
 
-/** Block for `ms` without a timer, because every caller here is synchronous. */
-function sleepSync(ms) {
+/**
+ * Block for `ms` without a timer and without spinning, because every caller
+ * here is synchronous: the thread sleeps in `Atomics.wait` on a private buffer
+ * nobody notifies, so the wait always runs to its timeout. The one sleep
+ * primitive for the harness's synchronous locks.
+ */
+export function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
@@ -214,6 +219,32 @@ export function stageAndCommit(file, content, validate, { encoding = "utf8" } = 
 const LOCK_STALE_MS = 30_000;
 
 /**
+ * What `mkdir` answers when another writer has the lock: EEXIST, and on
+ * Windows now and then EPERM while that writer is removing the same directory
+ * (measured at 23 of 3,200 attempts with eight processes in a tight loop). Both
+ * are waited out; anything else is a path that cannot be locked at all.
+ */
+const CONTENDED = new Set(["EEXIST", ...TRANSIENT]);
+
+/** Raised when {@link withFileLock} could not take the lock: the body was not run. */
+export class FileLockTimeoutError extends Error {
+  constructor({ file, lock, waitedMs, ageMs }) {
+    const held = Number.isFinite(ageMs) ? `, held for ${Math.round(ageMs / 1000)} s` : "";
+    super(
+      `could not lock ${file}: another writer kept ${lock} for the ${waitedMs} ms this waited${held}. ` +
+        "Nothing was written. Re-run once that writer finishes; a lock older than " +
+        `${LOCK_STALE_MS / 1000} s is treated as abandoned and taken over, so if no harness process is writing, ` +
+        `re-run after that or delete ${lock}.`,
+    );
+    this.name = "FileLockTimeoutError";
+    this.file = file;
+    this.lock = lock;
+    this.waitedMs = waitedMs;
+    this.ageMs = Number.isFinite(ageMs) ? ageMs : null;
+  }
+}
+
+/**
  * Run `body` with exclusive use of `file`, then return what it returned.
  *
  * An atomic rename makes a write all-or-nothing; it does nothing about two
@@ -228,53 +259,81 @@ const LOCK_STALE_MS = 30_000;
  * than {@link LOCK_STALE_MS} is taken anyway — a process killed mid-write must
  * not stop the workspace forever, and the writes it guards are short.
  *
+ * The body runs only under the lock. A lock another writer keeps past the
+ * retry ladder (up to about five seconds) is a {@link FileLockTimeoutError}.
+ * A lock path `mkdir` refuses for a reason other than contention throws
+ * `mkdir`'s own error — at once, or after the ladder when one of the transient
+ * codes never clears and no lock directory was ever there to explain it.
+ * Either way the body is not run, so nothing is written.
+ * Running it unlocked would be the very read-modify-write race the lock
+ * exists to close, silently, in the one situation where a second writer is
+ * provably present.
+ *
  * @param {string} file the file being read and rewritten
  * @param {() => T} body
+ * @param {{ retries?: number[] }} [options] the waits between attempts, in ms
  * @returns {T}
+ * @throws {FileLockTimeoutError} another writer kept the lock; the body was not run
  * @template T
  */
-export function withFileLock(file, body) {
+export function withFileLock(file, body, { retries = RETRY_DELAYS_MS } = {}) {
   const lock = `${file}.lock`;
   fs.mkdirSync(path.dirname(file), { recursive: true });
+  const started = Date.now();
   let held = false;
+  let age = Number.NaN;
+  let last = null;
+  // Whether a lock directory was ever seen: a writer was there. Without one,
+  // an EACCES or EPERM that never cleared is the directory refusing us.
+  let sawLock = false;
 
-  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+  for (let attempt = 0; attempt <= retries.length; attempt += 1) {
     try {
       fs.mkdirSync(lock);
       held = true;
       break;
     } catch (cause) {
-      if (cause.code !== "EEXIST") break; // an unlockable path is not a reason to skip the write
-      let age = 0;
+      if (!CONTENDED.has(cause.code)) throw cause;
+      last = cause;
+      if (cause.code === "EEXIST") sawLock = true;
       try {
         age = Date.now() - fs.statSync(lock).mtimeMs;
+        sawLock = true;
       } catch {
-        continue; // released between the failure and the question
+        age = Number.NaN;
+        if (cause.code === "EEXIST") continue; // released between the failure and the question
+        if (attempt < retries.length) sleepSync(retries[attempt]);
+        continue;
       }
       if (age > LOCK_STALE_MS) {
         try {
           fs.rmSync(lock, { recursive: true, force: true });
         } catch {
-          /* someone else got there first */
+          /* someone else got there first, or it cannot be removed yet */
         }
+        // A takeover that did not remove it waits like any other contention
+        // rather than spending the ladder in a burst.
+        if (fs.existsSync(lock) && attempt < retries.length) sleepSync(retries[attempt]);
         continue;
       }
-      if (attempt < RETRY_DELAYS_MS.length) sleepSync(RETRY_DELAYS_MS[attempt]);
+      if (attempt < retries.length) sleepSync(retries[attempt]);
     }
   }
 
+  if (!held) {
+    // No lock directory ever seen, and mkdir kept refusing it: the path cannot
+    // be locked (a read-only directory answers EACCES or EPERM for good).
+    if (!sawLock && last) throw last;
+    // the lock is someone else's: never removed here
+    throw new FileLockTimeoutError({ file, lock, waitedMs: Date.now() - started, ageMs: age });
+  }
   try {
-    // Unheld runs the body anyway: waiting forever, or refusing to record a
-    // measurement that was made, would both be worse than the race this
-    // narrows. The lock is an improvement on nothing, not a guarantee.
     return body();
   } finally {
-    if (held) {
-      try {
-        fs.rmSync(lock, { recursive: true, force: true });
-      } catch {
-        /* best effort */
-      }
+    try {
+      fs.rmSync(lock, { recursive: true, force: true });
+    } catch {
+      /* best effort */
     }
   }
 }

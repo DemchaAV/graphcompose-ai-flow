@@ -8,6 +8,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { acquireProjectLock, LOCK_FILE, lockHolder, ProjectLockedError } from "../lib/project-lock.mjs";
 
@@ -63,4 +65,69 @@ test("a stale lock — dead pid or unreadable — is taken over", () => {
   const again = acquireProjectLock(dir);
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir, LOCK_FILE), "utf8")).pid, process.pid);
   again.release();
+});
+
+test("repeated acquire and release leaves no exit listener behind", () => {
+  // A process that renders more than once — a pass that renders, then renders
+  // the debug overlay — took and released the lock each time and kept one exit
+  // listener per take: Node warned MaxListenersExceededWarning at the eleventh.
+  const dir = tempDir("listeners");
+  const before = process.listenerCount("exit");
+  for (let i = 0; i < 12; i += 1) {
+    const lock = acquireProjectLock(dir);
+    assert.equal(process.listenerCount("exit"), before + 1, "a held lock keeps one exit listener to release it");
+    lock.release();
+    assert.equal(process.listenerCount("exit"), before, `release ${i + 1} left its exit listener behind`);
+  }
+  releaseTwiceIsHarmless(dir, before);
+});
+
+function releaseTwiceIsHarmless(dir, before) {
+  const lock = acquireProjectLock(dir);
+  lock.release();
+  lock.release();
+  assert.equal(process.listenerCount("exit"), before);
+  assert.ok(!fs.existsSync(path.join(dir, LOCK_FILE)));
+}
+
+test("a lock nobody released is released when its process exits", () => {
+  // The render runtime takes the lock and never calls release(): it relies on
+  // the exit listener, whichever way the process leaves.
+  const dir = tempDir("exit");
+  const lib = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "lib", "project-lock.mjs")).href;
+  const child = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", `import { acquireProjectLock } from ${JSON.stringify(lib)}; acquireProjectLock(process.argv[1]); process.stdout.write("held");`, dir],
+    { encoding: "utf8" },
+  );
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stdout, "held");
+  assert.ok(!fs.existsSync(path.join(dir, LOCK_FILE)), "the exiting process left its lock behind");
+});
+
+test("an unreadable lock is waited on without spinning the CPU", () => {
+  // An unreadable lock may be a writer mid-write, so the taker waits a moment
+  // before calling it stale. That wait used to be a busy loop: 150 ms of a core.
+  const dir = tempDir("spin");
+  fs.writeFileSync(path.join(dir, LOCK_FILE), "not json");
+  const waits = [];
+  const original = Atomics.wait;
+  Atomics.wait = (...args) => {
+    waits.push(args[3]);
+    return original(...args);
+  };
+  let cpu;
+  const started = Date.now();
+  try {
+    const usage = process.cpuUsage();
+    acquireProjectLock(dir).release();
+    cpu = process.cpuUsage(usage);
+  } finally {
+    Atomics.wait = original;
+  }
+  const wall = Date.now() - started;
+  assert.ok(waits.some((ms) => ms >= 100), `the writer's grace was not a blocking wait (waits: ${JSON.stringify(waits)})`);
+  assert.ok(wall >= 100, `the unreadable lock was not given its grace (${wall} ms)`);
+  const busyMs = (cpu.user + cpu.system) / 1000;
+  assert.ok(busyMs < wall / 2, `the wait burned ${busyMs.toFixed(0)} ms of CPU in ${wall} ms`);
 });
