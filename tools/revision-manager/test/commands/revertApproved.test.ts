@@ -153,10 +153,15 @@ describe('revert-approved', () => {
 });
 
 describe('restore-component hygiene', () => {
+  // restore-component splices one method, so the fixtures carry the restored
+  // method; everything else in the template is the same in both revisions.
+  const GOOD_TEMPLATE = 'class T {\n    void renderHeader() { good(); }\n}\n';
+  const BAD_TEMPLATE = 'class T {\n    void renderHeader() { bad(); }\n}\n';
+
   it('strips render, review, and handoff artifacts and writes fresh user-request.md', async () => {
     await runNewRevision(projectRoot, 'baseline');
     const rev1Dir = path.join(projectRoot, 'revisions', 'revision-001');
-    await fs.writeFile(path.join(rev1Dir, 'generated-template.java'), 'class GoodHeader {}\n', 'utf8');
+    await fs.writeFile(path.join(rev1Dir, 'generated-template.java'), GOOD_TEMPLATE, 'utf8');
     await fs.writeFile(path.join(rev1Dir, 'architecture-plan.md'), '# good plan\n', 'utf8');
     await fs.writeFile(path.join(rev1Dir, 'layout-snapshot.json'), '{"old":true}', 'utf8');
     await fs.writeFile(path.join(rev1Dir, 'visual-review.md'), '# old review', 'utf8');
@@ -179,7 +184,8 @@ describe('restore-component hygiene', () => {
 
     await runNewRevision(projectRoot, 'edited header');
     const rev2Dir = path.join(projectRoot, 'revisions', 'revision-002');
-    await fs.writeFile(path.join(rev2Dir, 'generated-template.java'), 'class BadHeader {}\n', 'utf8');
+    await fs.writeFile(path.join(rev2Dir, 'generated-template.java'), BAD_TEMPLATE, 'utf8');
+    await fs.writeFile(path.join(rev2Dir, 'architecture-plan.md'), '# draft plan\n', 'utf8');
     await fs.writeFile(path.join(rev2Dir, 'cv-data.json'), '{"name":"KeepMe"}\n', 'utf8');
     await fs.writeFile(path.join(rev2Dir, 'output.png'), 'stale-png', 'utf8');
     await fs.writeFile(path.join(rev2Dir, 'visual-review.json'), '{"verdict":"REVISE"}', 'utf8');
@@ -205,10 +211,10 @@ describe('restore-component hygiene', () => {
     const rev3Dir = path.join(projectRoot, 'revisions', restored.id);
 
     await expect(fs.readFile(path.join(rev3Dir, 'generated-template.java'), 'utf8')).resolves.toBe(
-      'class GoodHeader {}\n',
+      GOOD_TEMPLATE,
     );
     await expect(fs.readFile(path.join(rev3Dir, 'architecture-plan.md'), 'utf8')).resolves.toBe(
-      '# good plan\n',
+      '# draft plan\n',
     );
     await expect(fs.readFile(path.join(rev3Dir, 'cv-data.json'), 'utf8')).resolves.toBe(
       '{"name":"KeepMe"}\n',
@@ -228,7 +234,6 @@ describe('restore-component hygiene', () => {
     expect(restored.artifacts).toEqual({
       userRequest: 'user-request.md',
       template: 'generated-template.java',
-      architecturePlan: 'architecture-plan.md',
       data: 'cv-data.json',
     });
     expect(restored.pendingArtifacts).toEqual(['output.pdf', 'output.png']);
