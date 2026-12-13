@@ -185,6 +185,7 @@ describe('restore-component hygiene', () => {
     await runNewRevision(projectRoot, 'edited header');
     const rev2Dir = path.join(projectRoot, 'revisions', 'revision-002');
     await fs.writeFile(path.join(rev2Dir, 'generated-template.java'), BAD_TEMPLATE, 'utf8');
+    await fs.writeFile(path.join(rev2Dir, 'architecture-plan.md'), '# draft plan\n', 'utf8');
     await fs.writeFile(path.join(rev2Dir, 'cv-data.json'), '{"name":"KeepMe"}\n', 'utf8');
     await fs.writeFile(path.join(rev2Dir, 'output.png'), 'stale-png', 'utf8');
     await fs.writeFile(path.join(rev2Dir, 'visual-review.json'), '{"verdict":"REVISE"}', 'utf8');
@@ -213,7 +214,7 @@ describe('restore-component hygiene', () => {
       GOOD_TEMPLATE,
     );
     await expect(fs.readFile(path.join(rev3Dir, 'architecture-plan.md'), 'utf8')).resolves.toBe(
-      '# good plan\n',
+      '# draft plan\n',
     );
     await expect(fs.readFile(path.join(rev3Dir, 'cv-data.json'), 'utf8')).resolves.toBe(
       '{"name":"KeepMe"}\n',

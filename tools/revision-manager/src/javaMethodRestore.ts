@@ -37,6 +37,8 @@ interface CodeTokenRef {
 export interface JavaMethodDeclaration {
   /** Declared Java method name (e.g. `renderHeader`). */
   name: string;
+  /** Name of the top-level type whose body declares the method. */
+  typeName: string;
   /** Start offset in the source string (including leading Javadoc/annotations and line indent if applicable). */
   start: number;
   /** End offset in the source string (immediately after the method's closing `}`). */
@@ -721,6 +723,7 @@ function parseTypeBodyMethods(
   codeTokens: CodeTokenRef[],
   bodyStart: number,
   bodyEnd: number,
+  typeName: string,
   out: JavaMethodDeclaration[],
 ): void {
   let i = bodyStart;
@@ -813,6 +816,7 @@ function parseTypeBodyMethods(
 
     out.push({
       name: methodName,
+      typeName,
       start,
       end,
       hasLeadingIndentOnly,
@@ -856,6 +860,7 @@ export function parseTopLevelJavaMethods(
     let parenDepth = 0;
     let angleDepth = 0;
     let typeKeyword: string | null = null;
+    let typeName = '';
 
     while (i < codeTokens.length) {
       const tok = codeTokens[i]!.token;
@@ -894,7 +899,7 @@ export function parseTopLevelJavaMethods(
               );
             }
             if (typeKeyword && typeKeyword !== '@interface') {
-              parseTypeBodyMethods(source, allTokens, codeTokens, i + 1, closeIdx, methods);
+              parseTypeBodyMethods(source, allTokens, codeTokens, i + 1, closeIdx, typeName, methods);
             }
             i = closeIdx + 1;
             break;
@@ -906,6 +911,8 @@ export function parseTopLevelJavaMethods(
             } else {
               typeKeyword = tok.value;
             }
+            const nameTok = codeTokens[i + 1]?.token;
+            typeName = nameTok?.kind === 'ident' ? nameTok.value : '';
           }
         }
       }
@@ -1003,6 +1010,11 @@ export function restoreJavaMethod(
 
   const draftMethod = matchedDraft[0]!;
   const sourceMethod = matchedSource[0]!;
+  if (draftMethod.typeName !== sourceMethod.typeName) {
+    throw new JavaMethodRestoreError(
+      `component method ${nameDesc} is declared in type ${sourceMethod.typeName} in ${sourceLabel} but in type ${draftMethod.typeName} in ${draftLabel}; refusing to move it between types`,
+    );
+  }
 
   // The restored method follows the line endings of the draft method it
   // replaces, so a file that mixes CRLF and LF keeps each region as it was.

@@ -3,9 +3,9 @@
  * method-level rollback.
  *
  * Resolves the Java template file for both the current draft and the source
- * revision independently (canonical `<SimpleClassName>.java` from
+ * revision independently (`<SimpleClassName>.java` from
  * `project.render.templateClass` -> `revision.artifacts.template` ->
- * `generated-template.java`), extracts ONLY the target top-level method
+ * `generated-template.java`; the first and last are the build's names), extracts ONLY the target top-level method
  * (including its leading Javadoc and annotations) from `--from`, and splices
  * it into a new DRAFT built from the current draft's sources (skipping render,
  * review, and handoff artifacts).

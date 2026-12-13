@@ -426,6 +426,24 @@ describe('restoreJavaMethod', () => {
     }
   });
 
+  it('refuses to move a method between top-level types', () => {
+    const draft = 'class A { int f; void renderHeader() { f = 1; } }\nclass H { }\n';
+    const source = 'class A { int f; }\nclass H { void renderHeader() { fromH(); } }\n';
+    expect(() => restoreJavaMethod(draft, source, 'renderHeader')).toThrow(
+      /declared in type H in source template but in type A in draft template/,
+    );
+    const sameType = draft.replace('f = 1;', 'f = 2;');
+    expect(restoreJavaMethod(sameType, draft, 'renderHeader').content).toBe(draft);
+  });
+
+  it('uses the file line ending for a restored method that replaces a one-line draft method', () => {
+    const draft = 'class T {\r\n    void renderHeader() { bad(); }\r\n}\r\n';
+    const source = 'class T {\n    void renderHeader() {\n        good();\n    }\n}\n';
+    expect(restoreJavaMethod(draft, source, 'renderHeader').content).toBe(
+      'class T {\r\n    void renderHeader() {\r\n        good();\r\n    }\r\n}\r\n',
+    );
+  });
+
   it('fails closed when target method is missing from source or draft', () => {
     const withHeader = 'public class T { void renderHeader() {} }\n';
     const withoutHeader = 'public class T { void renderFooter() {} }\n';
