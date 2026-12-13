@@ -18,7 +18,16 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { sleepSync } from "./atomic-write.mjs";
+
 export const LOCK_FILE = ".render.lock";
+
+/**
+ * How long an unreadable lock file is given before it is called stale: a
+ * writer that has created it and not yet written its record finishes well
+ * inside this.
+ */
+const WRITER_GRACE_MS = 150;
 
 export class ProjectLockedError extends Error {
   constructor(holder, file) {
@@ -47,6 +56,12 @@ function alive(pid) {
 
 /**
  * Take the project's render lock, or throw ProjectLockedError.
+ *
+ * The lock is released by `release()` or, failing that, when the process
+ * exits: a caller that never calls `release()` (the render runtime, which
+ * leaves through `process.exit` on its first failing step) still leaves no
+ * lock behind. `release()` removes that exit listener, so a process that takes
+ * and releases the lock many times does not accumulate them.
  *
  * @param {string} projectDir
  * @param {{ session?: string|null, env?: NodeJS.ProcessEnv }} [options]
@@ -78,11 +93,9 @@ export function acquireProjectLock(projectDir, options = {}) {
       }
       if (!holder) {
         // Unreadable: either a stale fragment or another process mid-write.
-        // Give a writer a moment before deciding it is stale.
-        const started = Date.now();
-        while (Date.now() - started < 150) {
-          /* spin briefly; the lock is taken synchronously by design */
-        }
+        // Give a writer a moment before deciding it is stale — blocked, not
+        // spinning: the lock is taken synchronously by design.
+        sleepSync(WRITER_GRACE_MS);
         try {
           holder = JSON.parse(fs.readFileSync(file, "utf8"));
           if (holder && holder.pid !== process.pid && alive(holder.pid)) {
@@ -108,6 +121,7 @@ export function acquireProjectLock(projectDir, options = {}) {
   const release = () => {
     if (released) return;
     released = true;
+    process.off("exit", release);
     try {
       const current = JSON.parse(fs.readFileSync(file, "utf8"));
       if (current.pid === process.pid) fs.unlinkSync(file);

@@ -27,7 +27,7 @@ import test from "node:test";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { AtomicReplaceError, replaceFileAtomic, stageAndCommit, withFileLock } from "../lib/atomic-write.mjs";
+import { AtomicReplaceError, FileLockTimeoutError, replaceFileAtomic, stageAndCommit, withFileLock } from "../lib/atomic-write.mjs";
 import { canonicalArtifactName, parseStaged } from "../write-artifact.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -476,3 +476,198 @@ test("a lock nobody released does not stop the workspace forever", () => {
   assert.ok(Date.now() - started < 4_000, "it did not sit out the retry ladder");
   assert.equal(fs.existsSync(lock), false, "and it released what it took");
 });
+
+test("a lock another writer holds fails closed: the body never runs and the error says what to do", () => {
+  const dir = tempDir("held");
+  const file = path.join(dir, "record.json");
+  const lock = `${file}.lock`;
+  fs.mkdirSync(lock); // fresh, so not stale: a live writer is inside it
+
+  let ran = false;
+  let caught = null;
+  try {
+    withFileLock(file, () => {
+      ran = true;
+      fs.writeFileSync(file, "{}");
+    }, { retries: [5, 10, 20] });
+  } catch (err) {
+    caught = err;
+  }
+
+  assert.ok(caught instanceof FileLockTimeoutError, `expected a FileLockTimeoutError, got ${caught?.name ?? "no error"}`);
+  assert.equal(ran, false, "the body ran without the lock");
+  assert.equal(fs.existsSync(file), false, "something was written without the lock");
+  assert.equal(caught.file, file);
+  assert.equal(caught.lock, lock);
+  assert.ok(caught.waitedMs >= 35, `waitedMs ${caught.waitedMs} is shorter than the ladder`);
+  assert.ok(Number.isFinite(caught.ageMs) && caught.ageMs >= 0, `ageMs ${caught.ageMs} is not the lock's age`);
+  assert.match(caught.message, /nothing was written/i);
+  assert.ok(caught.message.includes(lock), "the message names the lock to look at");
+  assert.ok(fs.existsSync(lock), "the other writer's lock was removed from under it");
+});
+
+test("a lock that cannot be created is refused, not run around", () => {
+  // One component longer than any filesystem allows: mkdir fails with
+  // something other than contention, and waiting will not change that.
+  const dir = tempDir("unlockable");
+  const file = path.join(dir, "a".repeat(252));
+  let ran = false;
+  const started = Date.now();
+  assert.throws(
+    () => withFileLock(file, () => (ran = true), { retries: [500] }),
+    (err) => typeof err.code === "string" && !["EEXIST", "EPERM", "EACCES", "EBUSY"].includes(err.code),
+  );
+  assert.equal(ran, false, "the body ran without the lock");
+  assert.ok(Date.now() - started < 400, "an error waiting will not change was waited out before it was reported");
+});
+
+const COUNTER = `
+import fs from "node:fs";
+import { withFileLock } from "${pathToFileURL(path.join(repoRoot, "scripts", "lib", "atomic-write.mjs")).href}";
+const [file, rounds] = process.argv.slice(2);
+for (let i = 0; i < Number(rounds); i += 1) {
+  withFileLock(file, () => {
+    const n = fs.existsSync(file) ? Number(fs.readFileSync(file, "utf8")) : 0;
+    fs.writeFileSync(file, String(n + 1));
+  });
+}
+`;
+
+test("an EPERM from mkdir is contention: waited out, then the body runs once under the lock", () => {
+  // Windows answers mkdir with EPERM, not EEXIST, now and then while another
+  // process is removing the same lock directory — measured at 23 of 3,200
+  // attempts with eight processes. Treated as a reason to run unlocked it let
+  // two writers in at once; treated as fatal it would refuse a writer for
+  // nothing. Two refusals here, then the directory is free.
+  const dir = tempDir("eperm");
+  const file = path.join(dir, "record.json");
+  const lock = `${file}.lock`;
+  const original = fs.mkdirSync;
+  let refusals = 0;
+  fs.mkdirSync = (target, ...rest) => {
+    if (target === lock && refusals < 2) {
+      refusals += 1;
+      throw Object.assign(new Error(`EPERM: operation not permitted, mkdir '${lock}'`), { code: "EPERM" });
+    }
+    return original.call(fs, target, ...rest);
+  };
+  let runs = 0;
+  let heldDuringBody = false;
+  try {
+    withFileLock(file, () => {
+      runs += 1;
+      heldDuringBody = fs.existsSync(lock);
+    }, { retries: [5, 5, 5] });
+  } finally {
+    fs.mkdirSync = original;
+  }
+  assert.equal(refusals, 2);
+  assert.equal(runs, 1);
+  assert.ok(heldDuringBody, "the body ran without the lock directory in place");
+  assert.equal(fs.existsSync(lock), false, "and the lock was released");
+});
+
+test("a lock released during the last wait is taken, not reported as held", () => {
+  // The ladder's last attempt sees EEXIST, and by the time it asks how old the
+  // lock is, the holder has released it. The lock is free: take it.
+  const dir = tempDir("last");
+  const file = path.join(dir, "record.json");
+  const lock = `${file}.lock`;
+  const original = fs.mkdirSync;
+  let refusals = 0;
+  fs.mkdirSync = (target, ...rest) => {
+    if (target === lock && refusals < 3) {
+      refusals += 1; // EEXIST with nothing there: released between the two calls
+      throw Object.assign(new Error(`EEXIST: file already exists, mkdir '${lock}'`), { code: "EEXIST" });
+    }
+    return original.call(fs, target, ...rest);
+  };
+  let runs = 0;
+  try {
+    assert.equal(withFileLock(file, () => (runs += 1), { retries: [5, 5] }), 1);
+  } finally {
+    fs.mkdirSync = original;
+  }
+  assert.equal(refusals, 3, "every attempt of the ladder was refused");
+  assert.equal(runs, 1);
+  assert.equal(fs.existsSync(lock), false, "and the lock was released");
+});
+
+test("many writers taking one lock in a tight loop lose no update and none is refused", async () => {
+  // The same lock, for real, across processes: on Windows this meets the EPERM
+  // above in some runs and not others, so it is a check of the whole, not the
+  // test that pins the EPERM rule.
+  const dir = tempDir("counter");
+  const script = path.join(dir, "counter.mjs");
+  fs.writeFileSync(script, COUNTER, "utf8");
+  const file = path.join(dir, "count.txt");
+  const writers = 4;
+  const rounds = 30;
+  const results = await Promise.all(
+    Array.from(
+      { length: writers },
+      () =>
+        new Promise((resolve) => {
+          let stderr = "";
+          const child = spawn(process.execPath, [script, file, String(rounds)], { stdio: ["ignore", "ignore", "pipe"] });
+          child.stderr.on("data", (chunk) => (stderr += chunk));
+          child.on("exit", (code) => resolve({ code, stderr }));
+        }),
+    ),
+  );
+  for (const { code, stderr } of results) assert.equal(code, 0, stderr);
+  assert.equal(Number(fs.readFileSync(file, "utf8")), writers * rounds, "an increment was lost");
+});
+
+/**
+ * Deny creating anything in `dir` (POSIX mode bits, or a deny ACE on Windows).
+ * Returns the undo, or null when the account cannot be named to icacls.
+ */
+function forbidCreating(dir) {
+  if (process.platform === "win32") {
+    const user = os.userInfo().username;
+    const deny = spawnSync("icacls", [dir, "/deny", `${user}:(AD)`], { encoding: "utf8" });
+    if (deny.status !== 0) return null;
+    return () => {
+      const undo = spawnSync("icacls", [dir, "/remove:d", user], { encoding: "utf8" });
+      assert.equal(undo.status, 0, undo.stderr || undo.stdout);
+    };
+  }
+  fs.chmodSync(dir, 0o555);
+  return () => fs.chmodSync(dir, 0o755);
+}
+
+test(
+  "a directory nobody may write to is refused with mkdir's own error, not blamed on a writer",
+  { skip: process.getuid?.() === 0 ? "root ignores the mode bits" : false },
+  (t) => {
+    const dir = tempDir("readonly");
+    const file = path.join(dir, "record.json");
+    const undo = forbidCreating(dir);
+    if (!undo) {
+      t.skip("icacls could not name this account");
+      return;
+    }
+    let ran = false;
+    let waited = 0;
+    try {
+      const started = Date.now();
+      assert.throws(
+        () => {
+          try {
+            withFileLock(file, () => (ran = true), { retries: [40, 40] });
+          } finally {
+            waited = Date.now() - started;
+          }
+        },
+        (err) => !(err instanceof FileLockTimeoutError) && (err.code === "EACCES" || err.code === "EPERM"),
+      );
+    } finally {
+      undo();
+    }
+    assert.equal(ran, false, "the body ran without the lock");
+    // The same codes are what a writer removing the lock answers for a moment,
+    // so they are waited out first rather than reported on the first try.
+    assert.ok(waited >= 70, `an EACCES/EPERM was reported after ${waited} ms, without waiting it out`);
+  },
+);
