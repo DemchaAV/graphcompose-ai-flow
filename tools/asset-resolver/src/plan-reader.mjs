@@ -337,8 +337,6 @@ export async function readAssetRequest(filePath) {
  */
 export const IMAGE_EXTENSIONS = Object.freeze(["png", "jpg", "jpeg", "svg", "webp"]);
 
-const SAFE_FORMAT_EXT_RE = /^[a-zA-Z0-9]{1,10}$/;
-
 function isSafeRelativeAssetPath(value) {
   try {
     validateRelativeAssetPath(value);
@@ -348,16 +346,11 @@ function isSafeRelativeAssetPath(value) {
   }
 }
 
-function safeExtension(relPath) {
-  const ext = path.posix.extname(relPath).slice(1);
-  return ext && SAFE_FORMAT_EXT_RE.test(ext) ? ext : null;
-}
-
 /**
  * The name's extension when it is a known image extension, else null. Image
  * tokens such as `header.portrait` carry a dot that is not an extension.
  */
-function imageExtension(name) {
+export function imageExtension(name) {
   const ext = path.posix.extname(name).slice(1).toLowerCase();
   return IMAGE_EXTENSIONS.includes(ext) ? ext : null;
 }
@@ -365,15 +358,6 @@ function imageExtension(name) {
 function stemOf(name) {
   const ext = path.posix.extname(name);
   return ext ? name.slice(0, -ext.length) : name;
-}
-
-function isSafeToken(value) {
-  try {
-    validateSafeToken(value);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -434,37 +418,34 @@ export function planImageEntries(images) {
       ? image.source
       : null;
 
+    // Locations before provenance: `path` and `file` say where the artwork is;
+    // `source` is tried last.
     const candidates = [];
-    for (const value of [source, image.path, image.file]) {
+    for (const value of [image.path, image.file, source]) {
       if (typeof value === "string" && !candidates.includes(value)) {
         candidates.push(value);
       }
     }
 
+    // Only png/jpg/jpeg/svg/webp count as an extension, in every branch: a dot
+    // in `header.portrait` or `logo.v2` is part of the name.
     let fileName;
-    let hasExtension;
     if (typeof image.file === "string") {
       fileName = path.posix.basename(image.file);
-      hasExtension = safeExtension(fileName) !== null;
     } else if (identifier !== null) {
+      const format = typeof image.format === "string" ? image.format.trim().toLowerCase() : "";
       const derived = imageExtension(identifier)
         ? null
-        : (safeExtension(image.path ?? "") ?? (source ? safeExtension(source) : null)
-          ?? (typeof image.format === "string" && SAFE_FORMAT_EXT_RE.test(image.format.trim())
-            ? image.format.trim().toLowerCase()
-            : null));
+        : (imageExtension(image.path ?? "") ?? (source ? imageExtension(source) : null)
+          ?? (IMAGE_EXTENSIONS.includes(format) ? format : null));
       fileName = validateSafeToken(derived ? `${identifier}.${derived}` : identifier, `${imageLabel} filename`);
-      hasExtension = imageExtension(identifier) !== null || derived !== null;
     } else if (typeof image.path === "string") {
       fileName = validateSafeToken(path.posix.basename(image.path), `${imageLabel} filename`);
-      hasExtension = safeExtension(fileName) !== null;
-    } else if (source && isSafeToken(path.posix.basename(source))) {
-      fileName = path.posix.basename(source);
-      hasExtension = safeExtension(fileName) !== null;
     } else {
+      // `source` is provenance, not a name.
       fileName = `image-${index + 1}`;
-      hasExtension = false;
     }
+    const hasExtension = imageExtension(fileName) !== null;
 
     // An entry without an extension also answers to <name>.png etc., so it
     // collides with any other entry whose name has that stem.

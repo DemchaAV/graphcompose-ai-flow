@@ -418,7 +418,7 @@ test("readAssetRequest returns validated icons, fonts, and images[] and rejects 
     const provenance = await readAssetRequest(reqPath);
     assert.equal(provenance.images.length, 5);
     const plans = planImageEntries(provenance.images);
-    assert.deepEqual(plans.map((p) => p.fileName), ["photo", "room-photo", "world-map", "headshot", "user-supplied"]);
+    assert.deepEqual(plans.map((p) => p.fileName), ["photo", "room-photo", "world-map", "headshot", "image-5"]);
     assert.deepEqual(plans[0].candidates, []);
     assert.deepEqual(plans[1].candidates, []);
     assert.deepEqual(plans[3].candidates, []);
@@ -1040,6 +1040,17 @@ test("images[] names: dotted tokens, stem collisions, and provenance that is not
   );
   // Two real extensions of one stem are two files.
   assert.equal(planImageEntries([{ token: "map.png" }, { token: "map.svg" }]).length, 2);
+  // A dot that is not an image extension is part of the name in every branch.
+  assert.deepEqual(
+    planImageEntries([{ token: "header" }, { path: "refs/header.portrait" }]).map((p) => p.fileName),
+    ["header", "header.portrait"],
+  );
+  assert.equal(planImageEntries([{ token: "logo" }, { file: "src/logo.v2" }])[1].hasExtension, false);
+  // Locations are tried before provenance.
+  assert.deepEqual(
+    planImageEntries([{ id: "a", source: "s/a.png", file: "f/a.png", path: "p/a.png" }])[0].candidates,
+    ["p/a.png", "f/a.png", "s/a.png"],
+  );
 
   const root = makeTempDir("gc-img-names-");
   try {
@@ -1064,6 +1075,50 @@ test("images[] names: dotted tokens, stem collisions, and provenance that is not
     );
     assert.deepEqual(results.map((r) => r.status), ["ok", "manual_drop_required", "manual_drop_required"]);
     assert.match(logs[0], /image "header\.portrait": ok -> assets\/images\/header\.portrait\.png/);
+
+    // Only a file of the destination's type is copied; jpg and jpeg are one type.
+    fs.mkdirSync(path.join(revisionDir, "reference"), { recursive: true });
+    fs.mkdirSync(path.join(revisionDir, "raw"), { recursive: true });
+    fs.writeFileSync(path.join(revisionDir, "reference", "logo-crop.png"), Buffer.from("PNG-BYTES"));
+    fs.writeFileSync(path.join(revisionDir, "raw", "mark.svg"), Buffer.from("<svg/>"));
+    fs.writeFileSync(path.join(revisionDir, "raw", "pic.jpeg"), Buffer.from("JPEG-BYTES"));
+    // A dangling junction: a link that points at nothing is a missing file.
+    const goneDir = path.join(root, "gone");
+    fs.mkdirSync(goneDir);
+    fs.symlinkSync(goneDir, path.join(revisionDir, "raw", "dangling"), process.platform === "win32" ? "junction" : "dir");
+    fs.rmSync(goneDir, { recursive: true });
+    // A directory sitting at the destination name, and a case-only clash
+    // for an entry with no extension.
+    fs.mkdirSync(path.join(imagesDir, "folder.png"));
+    fs.writeFileSync(path.join(imagesDir, "Stamp.JPG"), Buffer.from("STAMP"));
+    const typed = await resolveImages(
+      [
+        { id: "logo", file: "assets/images/logo.svg", source: "reference/logo-crop.png" },
+        { id: "mark", file: "assets/images/mark.svg", path: "raw/mark.svg", source: "reference/logo-crop.png" },
+        { id: "pic", file: "assets/images/pic.jpg", path: "raw/pic.jpeg" },
+        { id: "dangle", source: "raw/dangling" },
+        { id: "folder", file: "assets/images/folder.png" },
+        { id: "stamp" },
+      ],
+      revisionDir,
+      imagesDir,
+      (m) => logs.push(m),
+    );
+    assert.deepEqual(
+      typed.map((r) => `${r.id}:${r.status}:${r.file}`),
+      [
+        "logo:manual_drop_required:assets/images/logo.svg",
+        "mark:staged:assets/images/mark.svg",
+        "pic:staged:assets/images/pic.jpg",
+        "dangle:manual_drop_required:assets/images/dangle.{png,jpg,jpeg,svg,webp}",
+        "folder:manual_drop_required:assets/images/folder.png",
+        "stamp:manual_drop_required:assets/images/stamp.jpg",
+      ],
+    );
+    assert.equal(fs.existsSync(path.join(imagesDir, "logo.svg")), false, "PNG bytes must not land in a .svg");
+    assert.deepEqual(fs.readFileSync(path.join(imagesDir, "mark.svg")), Buffer.from("<svg/>"));
+    assert.ok(logs.some((m) => /image "folder": manual_drop_required - assets\/images\/folder\.png is not a regular file/.test(m)));
+    assert.ok(logs.some((m) => /image "stamp": manual_drop_required - assets\/images\/Stamp\.JPG differs only in case; rename it to assets\/images\/stamp\.jpg/.test(m)));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1135,8 +1190,8 @@ test("resolveImages rejects escaping symlinks/junctions (source & destination di
     await assert.rejects(
       () => resolveImages(
         [
-          { source: "a/Photo.png" },
-          { source: "b/photo.png" },
+          { path: "a/Photo.png" },
+          { path: "b/photo.png" },
         ],
         revisionDir,
         imagesDir,

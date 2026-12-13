@@ -266,18 +266,19 @@ resolver creates `<revision>/assets/images/` and checks each entry:
 
 - The destination name is the basename of `file`, else the entry's `token` /
   `id` / `name` (with the extension of `path`, `source` or `format` when it has
-  no `.png`/`.jpg`/`.jpeg`/`.svg`/`.webp` of its own, so `header.portrait`
-  becomes `header.portrait.png`), else the basename of `path`. Two entries that
-  would land on one file fail the request.
+  none, so `header.portrait` becomes `header.portrait.png`), else the basename
+  of `path`, else `image-<n>`. Only `.png`/`.jpg`/`.jpeg`/`.svg`/`.webp` count
+  as an extension. Two entries that would land on one file fail the request.
 - If that file already exists in `<revision>/assets/images/`, it logs `ok`. An
   entry whose name has no extension also accepts `<name>.png`, `.jpg`, `.jpeg`,
   `.svg` or `.webp`. Names are matched exactly, case included; a file that
   differs only in case (`Logo.png` for `logo.png`) is reported and never
   overwritten.
-- Otherwise, if `path`, `file` or `source` names a file inside the revision
-  directory (or its project root when the revision lives under
-  `<project>/revisions/<id>`), it copies the file atomically into
-  `<revision>/assets/images/`. Escaping symlinks and junctions are refused.
+- Otherwise it copies the first of `path`, `file`, `source` that names a file of
+  the destination's type (`.jpg` and `.jpeg` are one type) inside the revision
+  directory, or its project root when the revision lives under
+  `<project>/revisions/<id>`. The copy is atomic; escaping symlinks and
+  junctions are refused, and a dangling link counts as missing.
 - Otherwise it logs `manual_drop_required` with the expected destination.
 
 `file` and `path` are locations: path traversal, backslashes, absolute paths

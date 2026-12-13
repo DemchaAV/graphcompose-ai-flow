@@ -25,6 +25,7 @@ import { fileURLToPath } from "node:url";
 import {
   IMAGE_EXTENSIONS,
   assertPathInsideDir,
+  imageExtension,
   planImageEntries,
   readAssetRequest,
   validateFontRole,
@@ -324,6 +325,12 @@ async function assertRealPathInsideDir(targetPath, baseDir, label) {
   return assertPathInsideDir(realTarget, realBase, label);
 }
 
+/** Image type of a name, with jpeg and jpg as one type; null when not an image extension. */
+function normalizedImageType(name) {
+  const ext = imageExtension(name);
+  return ext === "jpeg" ? "jpg" : ext;
+}
+
 async function inspectContainedFile(candidatePath, baseDir, label) {
   let linkStat;
   try {
@@ -339,6 +346,8 @@ async function inspectContainedFile(candidatePath, baseDir, label) {
   try {
     resolvedRealPath = await assertRealPathInsideDir(candidatePath, baseDir, label);
   } catch (err) {
+    // A dangling link points at nothing: missing, like any other absent file.
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return null;
     if (linkStat.isSymbolicLink()) {
       throw new Error(`${label} "${candidatePath}" is a symlink escaping "${path.resolve(baseDir)}"`, { cause: err });
     }
@@ -403,28 +412,42 @@ export async function resolveImages(imageRequests, revisionDir, imagesDir, log) 
       continue;
     }
 
-    const destPath = assertPathInsideDir(
-      path.join(imagesDir, fileName),
-      imagesDir,
-      `image "${displayId}" destination path`,
-    );
-    const relativeDest = `assets/images/${fileName}`;
+    // An accepted name that exists but is not a regular file (a directory, a
+    // dangling link) is reported as it is.
+    const blocked = acceptedNames.find((name) => present.has(name));
+    if (blocked !== undefined) {
+      log(`image "${displayId}": manual_drop_required - assets/images/${blocked} is not a regular file`);
+      results.push({ id: displayId, status: "manual_drop_required", file: `assets/images/${blocked}` });
+      continue;
+    }
 
     // A file whose name differs only in case is the same file on Windows and
     // default macOS: staging would rename over the user's artwork. Leave it.
     const foldedAccepted = new Set(acceptedNames.map((name) => name.toLowerCase()));
     const caseClash = [...present].find((name) => foldedAccepted.has(name.toLowerCase()));
     if (caseClash !== undefined) {
+      const clashExt = imageExtension(caseClash);
+      const wanted = hasExtension || clashExt === null
+        ? `assets/images/${fileName}`
+        : `assets/images/${fileName}.${clashExt}`;
       log(
         `image "${displayId}": manual_drop_required - assets/images/${caseClash} differs only in case; `
-          + `rename it to ${relativeDest}`,
+          + `rename it to ${wanted}`,
       );
-      results.push({ id: displayId, status: "manual_drop_required", file: relativeDest });
+      results.push({ id: displayId, status: "manual_drop_required", file: wanted });
       continue;
     }
 
-    let stagedFrom = null;
+    // Copy only a file of the destination's type: PNG bytes never land in a
+    // .svg. A destination without an extension takes the source's.
+    const destExt = hasExtension ? normalizedImageType(fileName) : null;
+    let staged = null;
     for (const relPath of plan.candidates) {
+      const sourceExt = normalizedImageType(relPath);
+      if (destExt !== null && sourceExt !== destExt) continue;
+      const stagedName = destExt === null && imageExtension(relPath) !== null
+        ? `${fileName}.${imageExtension(relPath)}`
+        : fileName;
       for (const rootDir of searchRoots) {
         const candidatePath = assertPathInsideDir(
           path.resolve(rootDir, relPath),
@@ -437,22 +460,27 @@ export async function resolveImages(imageRequests, revisionDir, imagesDir, log) 
           `image "${displayId}" source path`,
         );
         if (foundRealPath) {
-          const bytes = await fs.readFile(foundRealPath);
-          await writeFileAtomic(destPath, bytes);
-          stagedFrom = relPath;
+          const destPath = assertPathInsideDir(
+            path.join(imagesDir, stagedName),
+            imagesDir,
+            `image "${displayId}" destination path`,
+          );
+          await writeFileAtomic(destPath, await fs.readFile(foundRealPath));
+          staged = { from: relPath, name: stagedName };
           break;
         }
       }
-      if (stagedFrom !== null) break;
+      if (staged !== null) break;
     }
 
-    if (stagedFrom !== null) {
-      log(`image "${displayId}": staged from ${stagedFrom} -> ${relativeDest}`);
-      results.push({ id: displayId, status: "staged", source: stagedFrom, file: relativeDest });
+    if (staged !== null) {
+      const relativeDest = `assets/images/${staged.name}`;
+      log(`image "${displayId}": staged from ${staged.from} -> ${relativeDest}`);
+      results.push({ id: displayId, status: "staged", source: staged.from, file: relativeDest });
     } else {
       const expected = hasExtension
-        ? relativeDest
-        : `${relativeDest}.{${IMAGE_EXTENSIONS.join(",")}}`;
+        ? `assets/images/${fileName}`
+        : `assets/images/${fileName}.{${IMAGE_EXTENSIONS.join(",")}}`;
       log(`image "${displayId}": manual_drop_required - place artwork at ${expected}`);
       results.push({ id: displayId, status: "manual_drop_required", file: expected });
     }
