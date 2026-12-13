@@ -9,9 +9,14 @@
  *     On hit: prints the cached JSON entry to stdout.
  *
  *   store --target <coord> --skills <id,id,...> --skill-pack <dir>
- *         --verdict <pass|halt> [--reason <text>] [--report <path>] [--cache <dir>]
+ *         --verdict <pass|halt> [--reason <text>] [--report <path>]
+ *         [--expect-key <hex>] [--cache <dir>]
  *     Writes the verdict to cache. The report body is read from the
- *     given file path, or from stdin if --report is omitted.
+ *     given file path, or from piped stdin if --report is omitted (a
+ *     terminal stdin needs --report). An empty report is a usage error:
+ *     the render gate refuses a cached entry with no report body. UTF-8
+ *     and BOM-marked UTF-16 reports are accepted. With --expect-key,
+ *     nothing is written unless the pack still hashes to that key.
  *
  *   key --target <coord> --skills <id,id,...> --skill-pack <dir>
  *     Prints the cache key the other subcommands would compute.
@@ -22,13 +27,23 @@
  *   delete --key <hex> [--cache <dir>]
  *     Deletes a cache entry by key.
  *
- * Default cache dir: tools/skill-validation-cache/.cache/ relative to
- * the repo root (resolved from this script's own directory).
+ *   cache-dir [--cache <dir>]
+ *     Prints {"cacheDir": "<absolute dir>"}: the directory the other
+ *     subcommands would use in this environment.
+ *
+ * Default cache dir: outside the install tree, so a read-only or
+ * replaced plugin install never holds verdicts. `--cache <dir>` wins;
+ * otherwise GRAPHCOMPOSE_SKILL_CACHE_DIR, then
+ * $GRAPHCOMPOSE_CACHE_DIR/skill-validation, then
+ * $PLUGIN_DATA (or $CLAUDE_PLUGIN_DATA)/cache/skill-validation, then
+ * ~/.cache/graphcompose-flow/skill-validation (see resolveCacheDir).
+ *
+ * Exit codes: 0 ok (lookup: hit), 1 lookup miss, 2 usage error,
+ * 3 any other error (unreadable pack, invalid key, corrupt entry, I/O).
  */
 
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { computeCacheKey } from '../src/hash.mjs';
 import {
@@ -36,11 +51,13 @@ import {
   storeEntry,
   listEntries,
   deleteEntry,
+  resolveCacheDir,
 } from '../src/store.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const TOOL_ROOT = path.resolve(__dirname, '..');
-const DEFAULT_CACHE_DIR = path.join(TOOL_ROOT, '.cache');
+function cacheDirFrom(opts) {
+  if (opts.cache === undefined) return resolveCacheDir(process.env);
+  return path.resolve(requireOpt(opts, 'cache'));
+}
 
 function parseArgs(argv) {
   const out = { _: [], opts: {} };
@@ -63,8 +80,8 @@ function parseArgs(argv) {
 }
 
 function requireOpt(opts, name) {
-  if (!opts[name]) {
-    console.error(`error: --${name} is required`);
+  if (typeof opts[name] !== 'string' || opts[name] === '') {
+    console.error(`error: --${name} <value> is required`);
     process.exit(2);
   }
   return opts[name];
@@ -78,9 +95,21 @@ function parseSkillList(raw) {
 }
 
 async function readStdin() {
-  let data = '';
-  for await (const chunk of process.stdin) data += chunk;
-  return data;
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks);
+}
+
+/**
+ * Report bytes as text. Windows PowerShell 5.1 writes `>` and `Out-File` as
+ * UTF-16LE with a BOM; read as UTF-8 that is mojibake no emptiness check
+ * sees through, so a BOM decides the encoding.
+ */
+function decodeReport(bytes) {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return bytes.subarray(2).toString('utf16le');
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return Buffer.from(bytes.subarray(2)).swap16().toString('utf16le');
+  const text = bytes.toString('utf8');
+  return text.startsWith('\uFEFF') ? text.slice(1) : text;
 }
 
 async function cmdKey(opts) {
@@ -99,13 +128,18 @@ async function cmdLookup(opts) {
   const targetCoordinate = requireOpt(opts, 'target');
   const skills = parseSkillList(requireOpt(opts, 'skills'));
   const skillPackDir = path.resolve(requireOpt(opts, 'skill-pack'));
-  const cacheDir = path.resolve(opts.cache || DEFAULT_CACHE_DIR);
+  const cacheDir = cacheDirFrom(opts);
   const { key } = await computeCacheKey({
     targetCoordinate,
     coveredSkills: skills,
     skillPackDir,
   });
-  const entry = await lookupEntry(cacheDir, key);
+  let entry;
+  try {
+    entry = await lookupEntry(cacheDir, key);
+  } catch (err) {
+    throw new Error(`cache entry ${key} is unreadable (${err.message}); remove it with: delete --key ${key}`);
+  }
   if (entry == null) {
     process.stderr.write(`cache MISS: ${key}\n`);
     process.exit(1);
@@ -123,16 +157,34 @@ async function cmdStore(opts) {
     console.error('error: --verdict must be "pass" or "halt"');
     process.exit(2);
   }
-  const cacheDir = path.resolve(opts.cache || DEFAULT_CACHE_DIR);
-  const reportBody = opts.report
-    ? await fs.readFile(path.resolve(opts.report), 'utf8')
-    : await readStdin();
+  const cacheDir = cacheDirFrom(opts);
+  if (opts.reason !== undefined) requireOpt(opts, 'reason');
+  if (opts.report === undefined && process.stdin.isTTY) {
+    console.error('error: --report <path> is required when stdin is a terminal');
+    process.exit(2);
+  }
+  const expectKey = opts['expect-key'] !== undefined ? requireOpt(opts, 'expect-key') : null;
+  const reportBody = decodeReport(opts.report !== undefined
+    ? await fs.readFile(path.resolve(requireOpt(opts, 'report')))
+    : await readStdin());
+  // The render gate halts on an entry without a report body, and a HIT is
+  // final, so an empty store would block that key until it is deleted.
+  if (reportBody.trim() === '') {
+    console.error('error: the report is empty; pass --report <path> or pipe the report on stdin');
+    process.exit(2);
+  }
 
   const { key, breakdown } = await computeCacheKey({
     targetCoordinate,
     coveredSkills: skills,
     skillPackDir,
   });
+  if (expectKey !== null && expectKey !== key) {
+    // The pack changed after the caller checked it: whatever is cached under
+    // the new key (a stored halt, say) must not be overwritten by a verdict
+    // nobody reached for that content.
+    throw new Error(`the pack now hashes to ${key}, not ${expectKey}; nothing was stored`);
+  }
 
   const entry = {
     verdict,
@@ -149,7 +201,7 @@ async function cmdStore(opts) {
 }
 
 async function cmdList(opts) {
-  const cacheDir = path.resolve(opts.cache || DEFAULT_CACHE_DIR);
+  const cacheDir = cacheDirFrom(opts);
   const entries = await listEntries(cacheDir);
   for (const e of entries) {
     process.stdout.write(JSON.stringify(e) + '\n');
@@ -157,9 +209,13 @@ async function cmdList(opts) {
   process.stderr.write(`${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}\n`);
 }
 
+async function cmdCacheDir(opts) {
+  process.stdout.write(JSON.stringify({ cacheDir: cacheDirFrom(opts) }) + '\n');
+}
+
 async function cmdDelete(opts) {
   const key = requireOpt(opts, 'key');
-  const cacheDir = path.resolve(opts.cache || DEFAULT_CACHE_DIR);
+  const cacheDir = cacheDirFrom(opts);
   await deleteEntry(cacheDir, key);
   process.stderr.write(`cache DELETED: ${key}\n`);
 }
@@ -183,19 +239,18 @@ async function main() {
     case 'delete':
       await cmdDelete(opts);
       break;
+    case 'cache-dir':
+      await cmdCacheDir(opts);
+      break;
     default:
-      console.error('usage: skill-validation-cache <key|lookup|store|list|delete> [options]');
+      console.error('usage: skill-validation-cache <key|lookup|store|list|delete|cache-dir> [options]');
       console.error('       run with no subcommand to see this help');
       process.exit(2);
   }
 }
 
 main().catch((err) => {
-  console.error(err.stack || err.message);
+  console.error(`error: ${err?.message ?? err}`);
+  if (process.env.DEBUG) console.error(err?.stack);
   process.exit(3);
 });
-
-// On Windows, the rare race where the temp file lingers around if the
-// process is killed mid-write is acceptable — the next store call
-// uses a new pid suffix so the previous tmp does not collide.
-void path.sep;

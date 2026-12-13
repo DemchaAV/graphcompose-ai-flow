@@ -1,187 +1,440 @@
 /**
  * Skill validation gate for render scripts.
  *
- * Sits between revision-existence check and the actual render
- * pipeline. Looks up the cached verdict from
- * tools/skill-validation-cache; on HIT, copies the verdict into the
- * revision's skill-validation-report.md and returns. On MISS, the
- * gate auto-populates a verdict=pass report keyed to "CI skill-
- * fixtures matrix" (the matrix in .github/workflows/ci.yml validates
- * every skill the manifest lists against the target coordinate on
- * every push), stores it under the same cache key so the second
- * render of the same skill pack + coordinate is a HIT, and returns.
+ * Sits between the revision-existence check and the actual render
+ * pipeline, and fails closed: every path that cannot establish a
+ * `pass` verdict stops the render with exit status 4 — the symmetric
+ * halt contract from skills/workflows/references/scope-routing.md
+ * § "Skill validation applies to every scope".
  *
- * On halt verdict (cached `verdict: halt`), the gate exits the
- * render process with status 4 — the symmetric halt contract from
- * skills/workflows/references/scope-routing.md § "Downstream halt contract".
+ * 1. The inputs are checked first. The project must pin a valid
+ *    `targetGraphComposeVersion`, name a `skillPack` that is a
+ *    `skills/versions/graphcompose-<major>.<minor>` folder of this
+ *    install on the same minor line, and the install must carry the
+ *    cache CLI and a skill manifest that lists skills.
+ * 2. The verdict cache (tools/skill-validation-cache) is consulted, in
+ *    the one directory the CLI resolves for this environment, which every
+ *    command the gate prints names with `--cache`. The key is computed
+ *    first, so a pack the CLI cannot hash halts as a pack error. On a HIT with verdict `pass`, the cached report is copied into the
+ *    revision's skill-validation-report.md. A cached `halt` writes its
+ *    report and stops the render; an unknown verdict, a malformed entry
+ *    or a lookup that errors stops it too.
+ * 3. On a clean MISS the pack is validated locally — every JSON file
+ *    parses, and a bundle pack's routes name only symbols its API
+ *    surfaces declare and constraints its claims assert. A pass is
+ *    stored in the cache (only if the pack still hashes to the key that
+ *    was checked), then written to the revision; a failed store stops
+ *    the render. With GRAPHCOMPOSE_STRICT_SKILL_GATE=1 a MISS
+ *    stops the render instead: only a verdict already in the cache is
+ *    replayed. Cache entries do not record who stored them, so a pass an
+ *    earlier non-strict render stored is replayed as well.
+ *
+ * Any other error inside the gate — a malformed pack shape, an
+ * unwritable revision folder — also stops the render with exit 4.
+ *
+ * The report written on a MISS says what it rests on: the local checks
+ * above, and the CI skill-fixtures matrix only when that matrix pins the
+ * same GraphCompose version as the project. It never claims fixture
+ * coverage for a coordinate no fixture builds against.
  */
 
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
+import { assertPathInside, validateBuildVersion } from "./input-validation.mjs";
+import { packLayout } from "./pack-surface.mjs";
+import { compareVersions, readPinnedVersion } from "./version-resolver.mjs";
+
+/** Set to "1" to refuse a render on a cache MISS instead of validating locally. */
+export const STRICT_ENV = "GRAPHCOMPOSE_STRICT_SKILL_GATE";
+
+/** Exit status of a render the gate stopped. */
+export const HALT_EXIT_CODE = 4;
+
+/** Where the strict-mode halt's printed `store` command wants the report file. */
+export const STRICT_REPORT_PLACEHOLDER = "<report.md>";
+
+const CACHE_KEY_PATTERN = /^[0-9a-f]{64}$/;
+
+/** Why the gate stopped a render. Carries the line printed before exit 4. */
+export class SkillGateHalt extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "SkillGateHalt";
+  }
+}
+
+function halt(message) {
+  throw new SkillGateHalt(message);
+}
+
 /**
  * Render-script entry point. Synchronous: render scripts are
  * spawnSync-shaped already, no async to thread.
+ *
+ * Exits the process with status 4 when the gate halts; returns only on pass.
  *
  * @param {object} opts
  * @param {string} opts.repoRoot       absolute path to the repo root
  * @param {string} opts.revisionDir    absolute path to the revision folder
  * @param {object} opts.project        parsed template-project.json
- * @returns {{ verdict: "pass" | "halt", source: "cache" | "fresh", key: string }}
+ * @param {Record<string,string|undefined>} [opts.env] environment (default process.env)
+ * @returns {{ verdict: "pass", source: "cache" | "fresh", key: string }}
  */
-export function ensureSkillValidationVerdict({ repoRoot, revisionDir, project }) {
+export function ensureSkillValidationVerdict(opts) {
+  try {
+    return evaluateSkillValidationGate(opts);
+  } catch (err) {
+    const reason =
+      err instanceof SkillGateHalt
+        ? err.message
+        : `the skill validation gate failed: ${err instanceof Error ? err.message : String(err)}`;
+    process.stderr.write(`[skill-cache] HALT: ${reason}\n`);
+    process.exit(HALT_EXIT_CODE);
+  }
+}
+
+/**
+ * The gate without the process exit: returns on pass, throws
+ * {@link SkillGateHalt} on every path that cannot establish one.
+ *
+ * @param {object} opts see {@link ensureSkillValidationVerdict}
+ * @returns {{ verdict: "pass", source: "cache" | "fresh", key: string }}
+ * @throws {SkillGateHalt}
+ */
+export function evaluateSkillValidationGate({ repoRoot, revisionDir, project, env = process.env }) {
   const log = (line) => process.stdout.write(`[skill-cache] ${line}\n`);
 
-  const cacheCli = path.join(
-    repoRoot,
-    "tools",
-    "skill-validation-cache",
-    "bin",
-    "skill-validation-cache.mjs",
-  );
+  const cacheCli = path.join(repoRoot, "tools", "skill-validation-cache", "bin", "skill-validation-cache.mjs");
   if (!fs.existsSync(cacheCli)) {
-    log("cache CLI not found; skipping (legacy render scripts)");
-    return { verdict: "pass", source: "fresh", key: "" };
+    halt(`the skill-validation cache CLI is missing from this install: ${cacheCli}`);
   }
 
-  const skillPackRel = project?.skillPack;
-  if (!skillPackRel) {
-    log("template-project.json has no skillPack; skipping");
-    return { verdict: "pass", source: "fresh", key: "" };
-  }
-  const skillPackDir = path.resolve(repoRoot, skillPackRel);
-  if (!fs.existsSync(skillPackDir)) {
-    log(`skill pack does not exist: ${skillPackDir}; skipping`);
-    return { verdict: "pass", source: "fresh", key: "" };
-  }
-
-  const targetCoordinate = deriveTargetCoordinate(project);
+  const version = checkTargetVersion(project);
+  const { skillPackRel, skillPackDir } = checkSkillPack(repoRoot, project, version);
   const skillIds = readSkillIdsFromManifest(repoRoot);
-  if (skillIds.length === 0) {
-    log("no skills in manifest; skipping");
-    return { verdict: "pass", source: "fresh", key: "" };
+  const targetCoordinate = deriveTargetCoordinate(version);
+  const runCli = (args, input) =>
+    spawnSync(process.execPath, [cacheCli, ...args], { cwd: repoRoot, encoding: "utf8", env, input });
+
+  // One cache directory for every call below and for every command printed
+  // for the user: a pasted command resolves the directory from the paster's
+  // environment, which need not be the render's.
+  const where = runCli(["cache-dir"]);
+  const cacheDir = where.status === 0 ? safeParseJson(where.stdout)?.cacheDir : null;
+  if (typeof cacheDir !== "string" || !path.isAbsolute(cacheDir)) {
+    halt(`could not resolve the skill-validation cache directory (exit ${where.status ?? where.signal ?? "?"}): ${cliError(where)}`);
+  }
+  const baseArgs = [
+    "--target", targetCoordinate,
+    "--skills", skillIds.join(","),
+    "--skill-pack", skillPackDir,
+    "--cache", cacheDir,
+  ];
+  // A command the user can paste as printed: absolute paths, no PATH lookup,
+  // the render's cache directory.
+  const cliCommand = (args) => [`node "${cacheCli}"`, ...args, "--cache", `"${cacheDir}"`].join(" ");
+  const removeHint = (key) => `Remove it with \`${cliCommand(["delete", "--key", key])}\`.`;
+
+  // The key first: a pack the CLI cannot hash is a pack error, not a cache one.
+  const keyResult = runCli(["key", ...baseArgs]);
+  const parsedKey = keyResult.status === 0 ? safeParseJson(keyResult.stdout) : null;
+  const key = parsedKey?.key;
+  if (typeof key !== "string" || !CACHE_KEY_PATTERN.test(key)) {
+    halt(`could not compute the cache key for ${skillPackRel} (exit ${keyResult.status}): ${cliError(keyResult)}`);
+  }
+  const fileCount = parsedKey.breakdown?.skillPackFileCount;
+  if (!Number.isInteger(fileCount) || fileCount <= 0) {
+    halt(`the skill pack ${skillPackRel} has no hashable files`);
   }
 
-  log(
-    `lookup target=${targetCoordinate} skills=${skillIds.length} pack=${skillPackRel}`,
-  );
-
-  const lookupArgs = [
-    "lookup",
-    "--target",
-    targetCoordinate,
-    "--skills",
-    skillIds.join(","),
-    "--skill-pack",
-    skillPackDir,
-  ];
-  const lookup = spawnSync("node", [cacheCli, ...lookupArgs], {
-    cwd: repoRoot,
-    encoding: "utf8",
-  });
+  log(`lookup target=${targetCoordinate} skills=${skillIds.length} pack=${skillPackRel} cache=${cacheDir}`);
+  const lookup = runCli(["lookup", ...baseArgs]);
 
   if (lookup.status === 0) {
-    const parsed = safeParseJson(lookup.stdout);
-    if (parsed?.entry?.reportBody) {
-      writeReport(revisionDir, parsed.entry.reportBody, repoRoot);
-      log(`HIT key=${parsed.key.slice(0, 12)} verdict=${parsed.entry.verdict}`);
-      enforceHalt(parsed.entry.verdict, parsed.entry.reason);
-      return { verdict: parsed.entry.verdict, source: "cache", key: parsed.key };
+    const { key: hitKey, entry } = parseCacheHit(lookup.stdout, removeHint);
+    if (hitKey !== key) {
+      halt(`cache lookup answered for ${hitKey}, not ${key}: the pack changed during the check`);
     }
-    log("lookup exited 0 but JSON shape was unexpected; treating as MISS");
-  } else if (lookup.status === 1) {
-    log("MISS — auto-populating verdict=pass keyed to CI skill-fixtures matrix");
-  } else {
-    log(`lookup failed (exit ${lookup.status}): ${lookup.stderr?.trim() ?? ""}`);
-    log("treating as MISS to keep the render unblocked");
+    if (entry.verdict === "halt") {
+      writeReport(revisionDir, entry.reportBody, repoRoot);
+      halt(`cached verdict blocks the render. reason: ${entry.reason || "<none>"}. See skill-fix-report.md.`);
+    }
+    if (entry.verdict !== "pass") {
+      halt(`cached entry ${key} has an unknown verdict ${JSON.stringify(entry.verdict)}. ${removeHint(key)}`);
+    }
+    writeReport(revisionDir, entry.reportBody, repoRoot);
+    log(`HIT key=${key.slice(0, 12)} verdict=pass`);
+    return { verdict: "pass", source: "cache", key };
+  }
+  // Exit 1 is also how Node reports a CLI that failed to load; only the
+  // CLI's own MISS line makes it a clean miss.
+  if (lookup.status !== 1 || !/^cache MISS\b/.test(`${lookup.stderr ?? ""}`)) {
+    halt(
+      `cache lookup failed (exit ${lookup.status ?? lookup.signal ?? "?"}) in ${cacheDir}: ${cliError(lookup)}. ` +
+        `If the entry for this key is corrupt: ${removeHint(key)}`,
+    );
   }
 
-  const keyArgs = [
-    "key",
-    "--target",
-    targetCoordinate,
-    "--skills",
-    skillIds.join(","),
-    "--skill-pack",
-    skillPackDir,
-  ];
-  const keyResult = spawnSync("node", [cacheCli, ...keyArgs], {
-    cwd: repoRoot,
-    encoding: "utf8",
-  });
-  const computedKey = safeParseJson(keyResult.stdout)?.key ?? "";
+  if (env?.[STRICT_ENV] === "1") {
+    halt(
+      `cache MISS for ${targetCoordinate} in ${cacheDir} with ${STRICT_ENV}=1 — only a verdict already in ` +
+        "the cache may be replayed. Store the Skill Validator's verdict for exactly this key with `" +
+        cliCommand([
+          "store",
+          "--target", targetCoordinate,
+          "--skills", skillIds.join(","),
+          "--skill-pack", `"${skillPackDir}"`,
+          "--verdict", "pass",
+          "--report", STRICT_REPORT_PLACEHOLDER,
+        ]) +
+        `\` (with \`--verdict halt\` for a failing report, and ${STRICT_REPORT_PLACEHOLDER} the report file), ` +
+        "or unset the variable.",
+    );
+  }
 
-  const autoReport = buildAutoPopulatedReport({
+  log("MISS — validating the skill pack locally");
+  let checks;
+  try {
+    checks = validateSkillPackLocally(skillPackDir, fileCount);
+  } catch (err) {
+    if (err instanceof SkillGateHalt) throw err;
+    halt(`skill pack ${skillPackRel} is malformed: ${err.message}`);
+  }
+  const report = buildLocalValidationReport({
     targetCoordinate,
+    version,
     skillIds,
     skillPackRel,
     repoRoot,
-    cacheKey: computedKey,
+    cacheKey: key,
+    checks,
   });
 
-  writeReport(revisionDir, autoReport, repoRoot);
-
-  const store = spawnSync(
-    "node",
+  const store = runCli(
     [
-      cacheCli,
-      "store",
-      "--target",
-      targetCoordinate,
-      "--skills",
-      skillIds.join(","),
-      "--skill-pack",
-      skillPackDir,
-      "--verdict",
-      "pass",
-      "--reason",
-      "auto-populated by render script; backed by CI skill-fixtures matrix",
+      "store", ...baseArgs,
+      "--verdict", "pass",
+      "--reason", "local skill-pack validation by the render gate",
+      "--expect-key", key,
     ],
-    { cwd: repoRoot, input: autoReport, encoding: "utf8" },
+    report,
   );
+  const storedKey = store.status === 0 ? safeParseJson(store.stdout)?.key : null;
   if (store.status !== 0) {
-    log(`store failed (exit ${store.status}): ${store.stderr?.trim() ?? ""}`);
-  } else {
-    log(`STORED key=${computedKey.slice(0, 12)}`);
+    halt(`storing the verdict failed (exit ${store.status ?? store.signal ?? "?"}): ${cliError(store)}`);
   }
-  return { verdict: "pass", source: "fresh", key: computedKey };
+  if (storedKey !== key) {
+    // The pass landed under a key nothing validated; take it back out.
+    let stuck = "";
+    if (typeof storedKey === "string" && CACHE_KEY_PATTERN.test(storedKey)) {
+      const removed = runCli(["delete", "--key", storedKey, "--cache", cacheDir]);
+      if (removed.status !== 0) {
+        stuck = ` The unvalidated pass under ${storedKey} could not be removed (${cliError(removed)}). ${removeHint(storedKey)}`;
+      }
+    }
+    halt(`the verdict was stored under ${String(storedKey).slice(0, 12)}, not ${key.slice(0, 12)}: the pack changed during the check.${stuck}`);
+  }
+  writeReport(revisionDir, report, repoRoot);
+  log(`STORED key=${key.slice(0, 12)} (local validation: ${checks.layout} pack, ${fileCount} files)`);
+  return { verdict: "pass", source: "fresh", key };
+}
+
+function cliError(result) {
+  if (result.error) return result.error.message;
+  const text = `${result.stderr ?? ""}`.trim();
+  return text ? text.split(/\r?\n/).filter((l) => l.trim() !== "").slice(0, 3).join(" | ") : "<no output>";
+}
+
+/**
+ * `targetGraphComposeVersion`, validated as X.Y.Z with an optional safe
+ * prerelease. A leading `v` (how JitPack tags are pinned, and what the
+ * version resolver records for them) is accepted and dropped.
+ */
+function checkTargetVersion(project) {
+  const raw = project?.targetGraphComposeVersion;
+  if (raw === undefined || raw === null || raw === "") {
+    halt("template-project.json has no targetGraphComposeVersion");
+  }
+  try {
+    return validateBuildVersion(typeof raw === "string" ? raw.replace(/^v/, "") : raw, "targetGraphComposeVersion");
+  } catch (err) {
+    halt(err.message);
+  }
+}
+
+/**
+ * `skillPack`, which must be `skills/versions/graphcompose-<line>` of this
+ * install, an existing directory, on the same major.minor line as `version`.
+ */
+function checkSkillPack(repoRoot, project, version) {
+  const skillPackRel = project?.skillPack;
+  if (typeof skillPackRel !== "string" || skillPackRel.trim() === "") {
+    halt("template-project.json has no skillPack");
+  }
+  const versionsDir = path.join(repoRoot, "skills", "versions");
+  let skillPackDir;
+  try {
+    skillPackDir = assertPathInside(versionsDir, path.resolve(repoRoot, skillPackRel), {
+      label: "skillPack",
+      allowEqual: false,
+    });
+  } catch (err) {
+    halt(err.message);
+  }
+  const [major, minor] = version.split(".");
+  const expected = `graphcompose-${major}.${minor}`;
+  if (path.dirname(skillPackDir) !== path.resolve(versionsDir) || path.basename(skillPackDir) !== expected) {
+    halt(
+      `skillPack ${JSON.stringify(skillPackRel)} does not match targetGraphComposeVersion ${version}: ` +
+        `expected skills/versions/${expected}`,
+    );
+  }
+  let stat;
+  try {
+    stat = fs.statSync(skillPackDir);
+  } catch {
+    halt(`skill pack does not exist: ${skillPackDir}`);
+  }
+  if (!stat.isDirectory()) halt(`skill pack is not a directory: ${skillPackDir}`);
+  return { skillPackRel, skillPackDir };
 }
 
 function readSkillIdsFromManifest(repoRoot) {
   const manifestPath = path.join(repoRoot, "skills", "skill-manifest.json");
-  if (!fs.existsSync(manifestPath)) return [];
+  let data;
   try {
-    const data = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-    return Array.isArray(data.skills)
-      ? data.skills.map((s) => s.id).filter(Boolean)
-      : [];
-  } catch {
-    return [];
+    data = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  } catch (err) {
+    halt(`cannot read the skill manifest ${manifestPath}: ${err.message}`);
   }
+  const ids = Array.isArray(data?.skills)
+    ? data.skills.map((s) => s?.id).filter((id) => typeof id === "string" && id.trim() !== "")
+    : [];
+  if (ids.length === 0) halt(`the skill manifest ${manifestPath} lists no skills`);
+  return ids;
 }
 
-function deriveTargetCoordinate(project) {
-  const raw = project?.targetGraphComposeVersion;
-  if (!raw) return "io.github.demchaav:graph-compose:1.9.0";
-  const cleaned = String(raw).replace(/^v/, "");
+/** Validate the shape of a `lookup` hit; anything off is a halt, not a MISS. */
+function parseCacheHit(stdout, removeHint) {
+  const parsed = safeParseJson(stdout);
+  const key = parsed?.key;
+  const entry = parsed?.entry;
+  if (typeof key !== "string" || !CACHE_KEY_PATTERN.test(key)) {
+    halt("cache lookup exited 0 without a valid key");
+  }
+  if (!entry || typeof entry !== "object") halt(`cached entry ${key} is not an object. ${removeHint(key)}`);
+  if (typeof entry.reportBody !== "string" || entry.reportBody.replace(/^\uFEFF/, "").trim() === "") {
+    halt(`cached entry ${key} has no reportBody. ${removeHint(key)}`);
+  }
+  return { key, entry };
+}
+
+function deriveTargetCoordinate(version) {
   // 1.6.7+ ships on Maven Central; pre-1.6.7 lives on JitPack.
-  if (compareSemver(cleaned, "1.6.7") >= 0) {
-    return `io.github.demchaav:graph-compose:${cleaned}`;
+  if (compareVersions(version, "1.6.7") >= 0) {
+    return `io.github.demchaav:graph-compose:${version}`;
   }
-  return `com.github.DemchaAV:GraphCompose:v${cleaned}`;
+  return `com.github.DemchaAV:GraphCompose:v${version}`;
 }
 
-function compareSemver(a, b) {
-  const pa = a.split(".").map((n) => Number(n) || 0);
-  const pb = b.split(".").map((n) => Number(n) || 0);
-  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
-    const ai = pa[i] ?? 0;
-    const bi = pb[i] ?? 0;
-    if (ai > bi) return 1;
-    if (ai < bi) return -1;
+/**
+ * Structural checks the gate runs itself on a cache MISS.
+ *
+ * Every non-hidden .json file in the pack must parse. A bundle pack
+ * (`api/` + `manifest.json`) must also carry `routing/tasks.json`, its
+ * API surfaces must declare symbols, and every route must name only
+ * symbols those surfaces declare and constraints `claims/index.json`
+ * asserts as behaviour — the same rule `scripts/check-bundle-consistency.mjs`
+ * applies. A flat pack must carry at least one .md file.
+ *
+ * @param {string} packDir absolute path to the pack
+ * @param {number} fileCount hashable files the cache key covered
+ * @returns {{ layout: string, fileCount: number, jsonFiles: number, routes: number, symbols: number, behaviours: number }}
+ * @throws {SkillGateHalt}
+ */
+export function validateSkillPackLocally(packDir, fileCount) {
+  const files = listPackFiles(packDir);
+  const json = new Map();
+  const ext = (f) => path.extname(f).toLowerCase();
+  for (const rel of files.filter((f) => ext(f) === ".json")) {
+    try {
+      json.set(rel, JSON.parse(fs.readFileSync(path.join(packDir, ...rel.split("/")), "utf8")));
+    } catch (err) {
+      halt(`skill pack file ${rel} does not parse: ${err.message}`);
+    }
   }
-  return 0;
+  const isBundle = packLayout(packDir) === "bundle";
+  const result = { layout: isBundle ? "bundle" : "flat", fileCount, jsonFiles: json.size, routes: 0, symbols: 0, behaviours: 0 };
+
+  if (!isBundle) {
+    if (!files.some((f) => ext(f) === ".md")) halt(`skill pack ${packDir} has no .md skill files`);
+    return result;
+  }
+
+  const manifest = json.get("manifest.json");
+  if (manifest === undefined) halt("bundle pack has no readable manifest.json");
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+    halt("bundle manifest.json is not a JSON object");
+  }
+  const tasksDoc = json.get("routing/tasks.json");
+  if (!tasksDoc) halt("bundle pack has no routing/tasks.json");
+  if (!Array.isArray(tasksDoc.tasks)) halt("routing/tasks.json has no tasks array");
+  const listOf = (value, what) => {
+    if (value === undefined || value === null) return [];
+    if (!Array.isArray(value)) halt(`bundle pack is malformed: ${what} is not an array`);
+    return value;
+  };
+  const claimsDoc = json.get("claims/index.json");
+  const behaviours = new Set(Object.keys(claimsDoc?.claims?.behavior ?? {}));
+
+  const symbols = new Set();
+  for (const [rel, doc] of json) {
+    if (!/^api\/[^/]+\.json$/.test(rel) || rel === "api/excluded.json") continue;
+    for (const pkg of listOf(doc?.packages, `${rel} packages`)) {
+      for (const type of listOf(pkg?.types, `${rel} types`)) {
+        if (type?.name) symbols.add(type.name);
+        for (const member of listOf(type?.members, `${rel} members`)) {
+          if (member?.name) {
+            symbols.add(member.name);
+            if (type?.name) symbols.add(`${type.name}.${member.name}`);
+          }
+        }
+      }
+    }
+  }
+  if (symbols.size === 0) halt("bundle pack API surfaces (api/*.json) declare no symbols");
+
+  const problems = [];
+  for (const route of tasksDoc.tasks) {
+    for (const id of listOf(route?.constraints, `route "${route?.task}" constraints`)) {
+      if (!behaviours.has(id)) problems.push(`route "${route.task}" names the constraint "${id}", which no claim asserts`);
+    }
+    for (const symbol of listOf(route?.symbols, `route "${route?.task}" symbols`)) {
+      if (!symbols.has(symbol)) problems.push(`route "${route.task}" names the symbol "${symbol}", which the API surfaces do not declare`);
+    }
+  }
+  if (problems.length > 0) {
+    halt(`bundle pack is inconsistent: ${problems.join("; ")}`);
+  }
+  return { ...result, routes: tasksDoc.tasks.length, symbols: symbols.size, behaviours: behaviours.size };
+}
+
+/** Non-hidden files under `packDir`, as POSIX relative paths. */
+function listPackFiles(packDir) {
+  const out = [];
+  const pending = [""];
+  while (pending.length > 0) {
+    const rel = pending.pop();
+    for (const entry of fs.readdirSync(path.join(packDir, rel), { withFileTypes: true })) {
+      if (entry.name.startsWith(".")) continue;
+      const childRel = rel === "" ? entry.name : `${rel}/${entry.name}`;
+      if (entry.isDirectory()) pending.push(childRel);
+      else if (entry.isFile()) out.push(childRel);
+    }
+  }
+  return out.sort();
 }
 
 function writeReport(revisionDir, body, repoRoot) {
@@ -240,111 +493,117 @@ function safeParseJson(text) {
   }
 }
 
-function enforceHalt(verdict, reason) {
-  if (verdict === "halt") {
-    process.stderr.write(
-      `[skill-cache] HALT: cached verdict blocks the render. ` +
-        `reason: ${reason || "<none>"}. See skill-fix-report.md.\n`,
-    );
-    process.exit(4);
-  }
-}
-
-function buildAutoPopulatedReport({
-  targetCoordinate,
-  skillIds,
-  skillPackRel,
-  repoRoot,
-  cacheKey,
-}) {
+/**
+ * The report a local validation writes. It names the checks that ran, and
+ * counts a skill as fixture-backed only when the CI skill-fixtures matrix
+ * builds against this very GraphCompose version.
+ */
+function buildLocalValidationReport({ targetCoordinate, version, skillIds, skillPackRel, repoRoot, cacheKey, checks }) {
   const fixtureMatrix = readFixtureMatrixFromCi(repoRoot);
-  const fixtureCoverage = readFixtureCoverageFromChecklist(repoRoot);
-  const { covered, uncovered } = splitSkillsByCoverage(skillIds, fixtureCoverage);
-  const partial = uncovered.length > 0;
+  const fixtureVersions = readFixtureVersions(repoRoot, fixtureMatrix);
+  const fixturesPinTarget =
+    fixtureMatrix.length > 0 &&
+    fixtureMatrix.every((f) => fixtureVersions.get(f) === version);
+  const coverage = fixturesPinTarget ? readFixtureCoverageFromChecklist(repoRoot) : new Map();
+  const { covered, uncovered } = splitSkillsByCoverage(skillIds, coverage);
+  const list = (ids, none) => (ids.length ? ids.map((id) => `- \`${id}\``).join("\n") : none);
 
-  const coveredList = covered.length
-    ? covered.map((id) => `- \`${id}\``).join("\n")
-    : "- (none)";
-  const uncoveredList = uncovered.length
-    ? uncovered.map((id) => `- \`${id}\``).join("\n")
-    : "- (none — every covered skill has a CI fixture)";
-  const fixtureList = fixtureMatrix.length
-    ? fixtureMatrix.map((f) => `- \`examples/skill-fixtures/${f}\``).join("\n")
-    : "- (fixture matrix not detected in .github/workflows/ci.yml)";
+  const pinned = [...new Set(fixtureMatrix.map((f) => fixtureVersions.get(f) ?? "unknown"))];
+  let fixtureSection;
+  if (fixtureMatrix.length === 0) {
+    fixtureSection =
+      "No CI skill-fixtures matrix was found in this install, so no skill is\n" +
+      "claimed to be fixture-validated.\n";
+  } else if (fixturesPinTarget) {
+    fixtureSection =
+      `The CI skill-fixtures matrix in \`.github/workflows/ci.yml\` builds every\n` +
+      `fixture below against GraphCompose \`${version}\`, the version this project\n` +
+      "pins. A skill counts as fixture-backed when its row in\n" +
+      "[validation/api-compatibility-checklist.md](validation/api-compatibility-checklist.md)\n" +
+      "says `yes` for both `Fixture exists` and `Fixture executed`. A failing\n" +
+      "fixture blocks the merge, so the list holds for a commit whose CI is green.\n\n" +
+      fixtureMatrix.map((f) => `- \`examples/skill-fixtures/${f}\``).join("\n") +
+      "\n";
+  } else {
+    fixtureSection =
+      `The CI skill-fixtures matrix pins GraphCompose ${pinned.map((v) => `\`${v}\``).join(", ")},\n` +
+      `not \`${version}\`. No CI fixture builds against this coordinate, so no\n` +
+      "skill is fixture-validated for it; the verdict rests on the local checks\n" +
+      "above alone.\n";
+  }
 
-  const partialBanner = partial
-    ? "**partial: true** — not every covered skill is fixture-backed; " +
-      "see the \"Not fixture-validated\" list below.\n\n"
-    : "";
+  const bundleLines =
+    checks.layout === "bundle"
+      ? `- \`routing/tasks.json\`: ${checks.routes} route(s), each naming only symbols the\n` +
+        `  API surfaces declare (${checks.symbols} symbol(s)) and constraints\n` +
+        `  \`claims/index.json\` asserts (${checks.behaviours} behaviour claim(s)).\n`
+      : "";
 
   return (
-    "# Skill Validation Report (auto-populated)\n" +
+    "# Skill Validation Report (local validation)\n" +
     "\n" +
-    partialBanner +
+    (uncovered.length > 0
+      ? "**partial: true** — not every skill is fixture-validated for this\n" +
+        "coordinate; see \"Not fixture-validated\" below.\n\n"
+      : "") +
     `Target coordinate: \`${targetCoordinate}\`  \n` +
     `Skill pack: \`${skillPackRel}\`  \n` +
     `Cache key: \`${cacheKey}\`\n` +
     "\n" +
     "## Source\n" +
     "\n" +
-    "This report was written by a render script (not by the Skill\n" +
-    "Validator Agent). The pass verdict is keyed to the CI skill-\n" +
-    "fixtures matrix in `.github/workflows/ci.yml`, which compiles\n" +
-    "and runs the fixtures listed below against the resolved\n" +
-    "coordinate on every push. If those jobs are green for this\n" +
-    "commit, every fixture-backed skill has been re-validated.\n" +
+    "This report was written by the render gate on a verdict-cache miss, not\n" +
+    "by the Skill Validator Agent. No fixture was compiled or run for it.\n" +
     "\n" +
-    "Fixture coverage is parsed from\n" +
-    // The target is a placeholder: `retargetChecklistLink` rewrites it for the
-    // revision the report is written into, because how far the checklist is
-    // depends on the layout and on whether the workspace is in the harness at
-    // all. Do not hardcode a depth here.
-    "[validation/api-compatibility-checklist.md](validation/api-compatibility-checklist.md)\n" +
-    "— rows whose `Fixture exists` AND `Fixture executed` columns\n" +
-    "both start with `yes` are treated as fixture-backed.\n" +
+    "## Local checks (all passed)\n" +
     "\n" +
-    "## Fixture-backed (verdict: pass keyed to CI)\n" +
+    `- \`targetGraphComposeVersion\` \`${version}\` is a valid version, and the\n` +
+    `  pack \`${skillPackRel}\` is a pack of this install on the same minor line.\n` +
+    `- The cache key covers ${checks.fileCount} .md/.json file(s) in the pack.\n` +
+    `- Every JSON file in the pack parses (${checks.jsonFiles} file(s); ${checks.layout} pack).\n` +
+    bundleLines +
     "\n" +
-    coveredList +
+    "## CI fixture coverage\n" +
     "\n" +
+    fixtureSection +
     "\n" +
-    "## Not fixture-validated (verdict still pass, but no live gate)\n" +
+    "## Fixture-backed for this coordinate\n" +
     "\n" +
-    uncoveredList +
+    list(covered, "- (none)") +
     "\n" +
     "\n" +
-    "## CI fixtures backing the fixture-backed list\n" +
+    "## Not fixture-validated (verdict pass on the local checks only)\n" +
     "\n" +
-    fixtureList +
+    list(uncovered, "- (none)") +
     "\n" +
     "\n" +
     "## Notes\n" +
     "\n" +
-    "- The fixture matrix runs `mvn -B test` against each module,\n" +
-    "  picking up `io.github.demchaav:graph-compose:1.9.0` from Maven\n" +
-    "  Central. A failing fixture would block the merge that produced\n" +
-    "  this revision, so by induction the fixture-backed list is\n" +
-    "  honest as long as the run is reproducible from main.\n" +
-    "- The \"Not fixture-validated\" list documents the honest gap.\n" +
-    "  Authoring a fixture for those skills would tighten the gate.\n" +
-    "  Until then the report is `partial: true` and a downstream agent\n" +
-    "  may decide to require an agent-driven Skill Validator pass\n" +
-    "  before approving anything that depends on those skills.\n" +
-    "- An agent-driven Skill Validator pass would write a richer\n" +
-    "  report and could surface per-skill drift the fixture matrix\n" +
-    "  does not catch. This auto-populated path is the floor, not the\n" +
-    "  ceiling.\n" +
+    "- An agent-driven Skill Validator pass writes a richer report and can\n" +
+    "  catch per-skill drift these checks cannot. Set\n" +
+    `  \`${STRICT_ENV}=1\` to refuse a render whose verdict is not already\n` +
+    "  in the cache instead of running these checks.\n" +
     "\n" +
     "verdict: pass\n"
   );
 }
 
+/** The GraphCompose version each fixture's pom.xml depends on, by fixture name. */
+function readFixtureVersions(repoRoot, fixtures) {
+  const out = new Map();
+  for (const fixture of fixtures) {
+    const pom = path.join(repoRoot, "examples", "skill-fixtures", fixture, "pom.xml");
+    if (!fs.existsSync(pom)) continue;
+    // The version resolver's reader: comments and dependencyManagement-only
+    // pins do not count, and a property reference is resolved.
+    const pinned = readPinnedVersion(pom);
+    if (pinned?.version) out.set(fixture, pinned.version);
+  }
+  return out;
+}
+
 function readFixtureCoverageFromChecklist(repoRoot) {
-  const checklistPath = path.join(
-    repoRoot,
-    "validation",
-    "api-compatibility-checklist.md",
-  );
+  const checklistPath = path.join(repoRoot, "validation", "api-compatibility-checklist.md");
   if (!fs.existsSync(checklistPath)) return new Map();
   const text = fs.readFileSync(checklistPath, "utf8");
   const lines = text.split(/\r?\n/);
@@ -359,8 +618,7 @@ function readFixtureCoverageFromChecklist(repoRoot) {
     const fixtureExists = cells[3]?.toLowerCase();
     const fixtureExecuted = cells[4]?.toLowerCase();
     if (!skillId || skillId === "skill id") continue;
-    const fixtureBacked =
-      fixtureExists === "yes" && fixtureExecuted.startsWith("yes");
+    const fixtureBacked = fixtureExists === "yes" && fixtureExecuted.startsWith("yes");
     coverage.set(skillId, fixtureBacked);
   }
   return coverage;
