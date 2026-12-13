@@ -59,6 +59,13 @@ export const RUNTIME = [
   // .github, which no install carries: a barrier that cannot validate holds
   // every artifact, which is how the analysis gate refused healthy runs.
   { from: "tools/schema-validate", skip: ["node_modules"] },
+  // The verdict cache the render gate consults before every render. The gate
+  // fails closed when the CLI is missing, so an install without it could not
+  // render at all. Plain Node with no dependencies, so nothing to npm-install;
+  // `.cache` is skipped so a verdict cache from an older checkout, which kept it
+  // in the tool folder, never travels with an install, and `test` because the
+  // tool's own smoke test is not runtime.
+  { from: "tools/skill-validation-cache", skip: [".cache", "node_modules", "test"] },
   // The TypeScript CLIs ship as their build output plus the manifests needed to
   // install runtime dependencies; their source and dev toolchain stay behind.
   { from: "tools/revision-manager/bin" },

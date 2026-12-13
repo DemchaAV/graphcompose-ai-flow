@@ -22,11 +22,12 @@
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { RUNTIME, shipped } from "../../adapters/lib/runtime.mjs";
+import { NPM_PACKAGES, RUNTIME, copyRuntime, shipped } from "../../adapters/lib/runtime.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const SKILLS = path.join(repoRoot, "skills", "workflows");
@@ -177,4 +178,69 @@ test("no installer declares a payload of its own", () => {
       `${path.relative(repoRoot, installer)} does not use the shared payload`,
     );
   }
+});
+
+test("the render gate's verdict cache ships and needs nothing installed beside it", () => {
+  // scripts/lib/skill-validation-gate.mjs runs before every render and halts
+  // when tools/skill-validation-cache is not there. The plugin is a full clone
+  // and always has it; an installed copy has only what RUNTIME lists.
+  const toolRel = "tools/skill-validation-cache";
+  const toolDir = path.join(repoRoot, toolRel);
+  const sources = ["bin", "src"].flatMap((sub) =>
+    fs.readdirSync(path.join(toolDir, sub)).map((name) => `${toolRel}/${sub}/${name}`),
+  );
+  assert.ok(sources.length >= 3, `only ${sources.length} files under ${toolRel}/bin and src`);
+  const missing = [...sources, `${toolRel}/package.json`].filter((rel) => !shipped(rel));
+  assert.deepEqual(missing, [], `the render gate's cache CLI is not in the installed runtime: ${missing.join(", ")}`);
+
+  // Nothing runs npm for it, so it must stay dependency-free.
+  const pkg = JSON.parse(fs.readFileSync(path.join(toolDir, "package.json"), "utf8"));
+  assert.deepEqual(Object.keys(pkg.dependencies ?? {}), [], `${toolRel} has runtime dependencies`);
+  assert.ok(!NPM_PACKAGES.includes(toolRel));
+  for (const rel of sources) {
+    const text = fs.readFileSync(path.join(repoRoot, rel), "utf8");
+    const specifiers = [
+      // import x from "y"; export { x } from "y"
+      ...text.matchAll(/^\s*(?:import|export)\b[^;]*?\bfrom\s+['"]([^'"]+)['"]/gm),
+      // import "y";
+      ...text.matchAll(/^\s*import\s*['"]([^'"]+)['"]/gm),
+      // await import("y")
+      ...text.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]/g),
+    ].map((match) => match[1]);
+    for (const specifier of specifiers) {
+      assert.ok(
+        specifier.startsWith("node:") || specifier.startsWith("."),
+        `${rel} imports ${specifier}, which an installed copy would have to npm-install`,
+      );
+    }
+  }
+
+  // A verdict cache left in the tool folder by an older checkout is per-machine.
+  const entry = RUNTIME.find((item) => item.from === toolRel);
+  assert.ok(entry?.skip?.includes(".cache"), `${toolRel} is copied with its .cache folder`);
+  assert.ok(entry?.skip?.includes("test"), `${toolRel} is copied with its own test folder`);
+});
+
+test("an installed copy passes the render gate on its own files", async (t) => {
+  // The end-to-end form of the check above: copy the runtime the way the Codex
+  // and Gemini installers and the Agensi bundle do, then run the gate the
+  // copy carries against the copy. A clean pack must pass fresh, then replay.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "host-parity-gate-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const installed = path.join(root, "runtime");
+  // Unbuilt outputs (the renderer jar, dist/) are irrelevant to the gate.
+  copyRuntime(installed, { tolerateMissing: true });
+  const revisionDir = path.join(root, "revision");
+  fs.mkdirSync(revisionDir);
+
+  const gateModule = path.join(installed, "scripts", "lib", "skill-validation-gate.mjs");
+  const { evaluateSkillValidationGate, STRICT_ENV } = await import(pathToFileURL(gateModule).href);
+  const env = { ...process.env, GRAPHCOMPOSE_SKILL_CACHE_DIR: path.join(root, "cache") };
+  delete env[STRICT_ENV];
+  const project = { targetGraphComposeVersion: "2.2.0", skillPack: "skills/versions/graphcompose-2.2" };
+  const run = () => evaluateSkillValidationGate({ repoRoot: installed, revisionDir, project, env });
+
+  assert.equal(run().source, "fresh");
+  assert.equal(run().source, "cache");
+  assert.ok(fs.existsSync(path.join(revisionDir, "skill-validation-report.md")));
 });
