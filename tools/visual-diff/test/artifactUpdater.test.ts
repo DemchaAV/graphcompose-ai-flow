@@ -274,5 +274,32 @@ describe('perceptual color metrics in classification markdown and stats JSON', (
     expect(unmeasuredMd).toContain('- classification: `UNMEASURED`');
     expect(unmeasuredMd).not.toContain('color deltaE2000');
     expect(unmeasuredMd).not.toContain('worst color window');
+
+    // Identical pages: the color summary is printed, the zero worst window is not.
+    const identical: VisualDiffStats = {
+      ...SAMPLE_STATS,
+      perceptual: {
+        ssim: 1,
+        worstWindow: { ssim: 1, x: 0, y: 0, size: 32 },
+        downsample: 4,
+        blurred: true,
+        window: 8,
+        classification: 'IDENTICAL',
+        color: {
+          meanDeltaE2000: 0,
+          p95DeltaE2000: 0,
+          maxDeltaE2000: 0,
+          meanDeltaE76: 0,
+          maxDeltaE76: 0,
+          meanChromaDiff: 0,
+          p95ChromaDiff: 0,
+          maxChromaDiff: 0,
+          worstWindow: { deltaE2000: 0, deltaE76: 0, chromaDiff: 0, x: 0, y: 0, size: 32 },
+        },
+      },
+    };
+    const identicalMd = renderClassificationMarkdown(identical);
+    expect(identicalMd).toContain('- color deltaE2000: mean `0`, p95 `0`, max `0`');
+    expect(identicalMd).not.toContain('worst color window');
   });
 });

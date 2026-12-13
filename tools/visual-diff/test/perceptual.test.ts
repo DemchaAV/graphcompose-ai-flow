@@ -161,14 +161,31 @@ describe('perceptualSimilarity', () => {
 });
 
 describe('edge padding and UNMEASURED boundaries', () => {
-  it('toGray uses ceil dimensions and preserves exact mean on partial edge blocks', () => {
+  it('toGray uses ceil dimensions and an edge-anchored full last block', () => {
     const img = solidPage(259, 127, [180, 180, 180, 255]);
     const g = toGray(img.data, img.width, img.height, 4);
     expect(g.width).toBe(65);
     expect(g.height).toBe(32);
-    // Partial right/bottom edge blocks average only their real pixels (no zero-padding darkening).
+    // The trailing blocks hold only real pixels: no zero-padding darkening.
     expect(g.data[64]).toBeCloseTo(180, 4);
     expect(g.data[31 * 65 + 64]).toBeCloseTo(180, 4);
+
+    // The last block on a non-multiple axis is anchored at the far edge
+    // (columns 255..258 of 259), so one black trailing column is a quarter of
+    // it, as it would be inside any interior block — not a third of a partial
+    // block (170) and not a dropped column (255).
+    const edge = solidPage(259, 4, [255, 255, 255, 255]);
+    paintRect(edge, 258, 0, 1, 4, [0, 0, 0, 255]);
+    const gEdge = toGray(edge.data, edge.width, edge.height, 4);
+    expect(gEdge.data[64]).toBeCloseTo(255 * 0.75, 3);
+    expect(gEdge.data[63]).toBeCloseTo(255, 4);
+
+    // An image smaller than one block is one block over all of its pixels.
+    const tiny = solidPage(3, 2, [180, 180, 180, 255]);
+    const gTiny = toGray(tiny.data, tiny.width, tiny.height, 4);
+    expect(gTiny.width).toBe(1);
+    expect(gTiny.height).toBe(1);
+    expect(gTiny.data[0]).toBeCloseTo(180, 4);
 
     const a4 = solidPage(1240, 1753, [255, 255, 255, 255]);
     const gA4 = toGray(a4.data, a4.width, a4.height, 4);
@@ -188,10 +205,12 @@ describe('edge padding and UNMEASURED boundaries', () => {
       expect(r.ssim).not.toBeNull();
       expect(r.ssim as number).toBeLessThan(0.95);
       expect(r.worstWindow).not.toBeNull();
-      expect(r.worstWindow?.x).toBe(228);
+      // Flush with the right edge, inside the image.
+      expect(r.worstWindow?.x).toBe(width - 32);
+      expect(r.worstWindow?.size).toBe(32);
       expect(r.color).not.toBeNull();
-      expect(r.color?.maxDeltaE2000).toBeGreaterThan(20);
-      expect(r.color?.worstWindow?.x).toBe(228);
+      expect(r.color?.maxDeltaE2000).toBeGreaterThan(3);
+      expect(r.color?.worstWindow?.x).toBe(width - 32);
     }
   });
 
@@ -206,9 +225,9 @@ describe('edge padding and UNMEASURED boundaries', () => {
       const r = perceptualSimilarity(ref, out);
       expect(r.ssim).not.toBeNull();
       expect(r.ssim as number).toBeLessThan(0.95);
-      expect(r.worstWindow?.y).toBe(96);
-      expect(r.color?.maxDeltaE2000).toBeGreaterThan(20);
-      expect(r.color?.worstWindow?.y).toBe(96);
+      expect(r.worstWindow?.y).toBe(height - 32);
+      expect(r.color?.maxDeltaE2000).toBeGreaterThan(3);
+      expect(r.color?.worstWindow?.y).toBe(height - 32);
     }
 
     // Standard 150-DPI A4: 1240x1753 has 1 trailing row (y = 1752).
@@ -217,9 +236,33 @@ describe('edge padding and UNMEASURED boundaries', () => {
     paintRect(outA4, 0, 1752, 1240, 1, [0, 0, 0, 255]);
     const rA4 = perceptualSimilarity(refA4, outA4);
     expect(rA4.ssim as number).toBeLessThan(1);
-    expect(rA4.worstWindow?.y).toBe(1724);
-    expect(rA4.color?.maxDeltaE2000).toBeGreaterThan(20);
-    expect(rA4.color?.worstWindow?.y).toBe(1724);
+    expect(rA4.worstWindow?.y).toBe(1753 - 32);
+    expect(rA4.color?.maxDeltaE2000).toBeGreaterThan(3);
+    expect(rA4.color?.worstWindow?.y).toBe(1753 - 32);
+  });
+
+  it('weighs a trailing-edge pixel no more than the same defect one row inside', () => {
+    // Row 1752 is the only row of 1753 past the 4-pixel stride; row 1751 sits
+    // in the last full stride block and in the edge-anchored block. A partial
+    // edge block averaged over its single real row would make the 1px rule on
+    // row 1752 read like a 4px band: ssim 0.9821 and max deltaE2000 24 against
+    // 0.9856 and 1.9 one row up.
+    const score = (row: number) => {
+      const ref = solidPage(1240, 1753, [255, 255, 255, 255]);
+      const out = solidPage(1240, 1753, [255, 255, 255, 255]);
+      paintRect(out, 0, row, 1240, 1, [0, 0, 0, 255]);
+      return perceptualSimilarity(ref, out);
+    };
+    const trailing = score(1752);
+    const inside = score(1751);
+    expect(trailing.ssim as number).toBeGreaterThanOrEqual(inside.ssim as number);
+    expect(trailing.worstWindow?.ssim as number).toBeGreaterThanOrEqual(inside.worstWindow?.ssim as number);
+    expect(trailing.color?.maxDeltaE2000 as number).toBeLessThanOrEqual(inside.color?.maxDeltaE2000 as number);
+    // Both windows lie inside the page.
+    for (const r of [trailing, inside]) {
+      expect((r.worstWindow?.y as number) + (r.worstWindow?.size as number)).toBeLessThanOrEqual(1753);
+      expect((r.color?.worstWindow?.y as number) + (r.color?.worstWindow?.size as number)).toBeLessThanOrEqual(1753);
+    }
   });
 
   it('detects an isoluminant color strip inside the trailing 3 right pixels', () => {
@@ -231,8 +274,8 @@ describe('edge padding and UNMEASURED boundaries', () => {
     const r = perceptualSimilarity(ref, out);
     expect(r.ssim).toBe(1);
     expect(r.color?.maxDeltaE2000).toBeGreaterThan(15);
-    expect(r.color?.maxChromaDiff).toBeGreaterThan(20);
-    expect(r.color?.worstWindow?.x).toBe(228);
+    expect(r.color?.maxChromaDiff).toBeGreaterThan(10);
+    expect(r.color?.worstWindow?.x).toBe(259 - 32);
   });
 
   it('preserves UNMEASURED whenever width or height is below window * downsample', () => {
@@ -356,6 +399,9 @@ describe('CIE Lab, chroma, CIE76, and CIEDE2000 color metrics', () => {
       [50.0, 2.4900, -0.0010, 50.0, -2.4900, 0.0010, 7.1792],
       [50.0, 2.4900, -0.0010, 50.0, -2.4900, 0.0011, 7.2195],
       [50.0, 2.4900, -0.0010, 50.0, -2.4900, 0.0012, 7.2195],
+      [50.0, -0.0010, 2.4900, 50.0, 0.0009, -2.4900, 4.8045],
+      [50.0, -0.0010, 2.4900, 50.0, 0.0010, -2.4900, 4.8045],
+      [50.0, -0.0010, 2.4900, 50.0, 0.0011, -2.4900, 4.7461],
       // Hue wrap across 0°/360° and large differences
       [50.0, 2.5, 0.0, 50.0, 0.0, -2.5, 4.3065],
       [50.0, 2.5, 0.0, 73.0, 25.0, -18.0, 27.1492],
@@ -375,6 +421,7 @@ describe('CIE Lab, chroma, CIE76, and CIEDE2000 color metrics', () => {
       [90.8027, -2.0831, 1.4410, 91.1528, -1.6435, 0.0447, 1.4441],
       [90.9257, -0.5406, -0.9208, 88.6381, -0.8985, -0.7239, 1.5381],
       [6.7747, -0.2908, -2.4247, 5.8714, -0.0985, -2.2286, 0.6377],
+      [2.0776, 0.0795, -1.1350, 0.9033, -0.0636, -0.5514, 0.9082],
     ];
 
     for (const [L1, a1, b1, L2, a2, b2, expected] of pairs) {
@@ -507,6 +554,15 @@ describe('CIE Lab, chroma, CIE76, and CIEDE2000 color metrics', () => {
       y: 32,
       size: 32,
     });
+
+    // The color grid is blurred with the SSIM grid: one 4x4 dot, a single
+    // downsampled block, spreads over its 3x3 neighbourhood and its peak drops.
+    const dot = solidPage(128, 128, [255, 255, 255, 255]);
+    paintRect(dot, 64, 64, 4, 4, [0, 128, 128, 255]);
+    const dotSharp = perceptualSimilarity(ref, dot, { blur: false });
+    const dotBlurred = perceptualSimilarity(ref, dot);
+    expect(dotSharp.color?.maxDeltaE2000).toBeCloseTo(expectedDe00, 3);
+    expect(dotBlurred.color?.maxDeltaE2000 as number).toBeLessThan((dotSharp.color?.maxDeltaE2000 as number) / 2);
 
     const rNan = perceptualSimilarity(ref, ref, { downsample: Number.NaN, window: Number.POSITIVE_INFINITY });
     expect(rNan.downsample).toBe(4);

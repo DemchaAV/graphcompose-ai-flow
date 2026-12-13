@@ -17,6 +17,11 @@
  * Identical pages score 1; the same layout in a substituted typeface scores
  * high; a block in the wrong place or missing scores low.
  *
+ * Luminance cannot see a colour swap at equal brightness, so the same grid
+ * (in linear light, blurred the same way) also yields CIE L*a*b* colour
+ * differences — CIEDE2000, CIE76 and chroma — under `color`. They are reported
+ * beside the SSIM and do not change its classification.
+ *
  * It is a second signal, not a replacement. The pixel diff still localises
  * (region-diff, the diff image); this says how far the page is, in the sense
  * a reader means. Thresholds are provisional and stated as such — see
@@ -24,7 +29,7 @@
  */
 
 export interface PerceptualOptions {
-  /** Block size for the downsample. Default 4: a 1240x1753 page becomes 310x439 (partial edge blocks included). */
+  /** Block size for the downsample. Default 4: a 1240x1753 page becomes 310x439 (the trailing row is measured, in an edge-anchored block). */
   downsample?: number;
   /** Apply one 3x3 box blur after downsampling. Default true. */
   blur?: boolean;
@@ -93,9 +98,10 @@ export interface PerceptualResult {
   ssim: number | null;
   /**
    * The worst window, so a page that is right everywhere but one block still says so.
-   * Coordinates are in full-resolution pixels; `size` is the nominal `window * downsample`
-   * edge, so an edge-anchored window on a non-multiple dimension can extend up to
-   * `downsample - 1` pixels past the image's nominal right/bottom edge.
+   * Coordinates are in full-resolution pixels and `size` is `window * downsample`;
+   * the box always lies inside the image (an edge-anchored window on a
+   * non-multiple dimension is reported flush with the right/bottom edge, a box
+   * that contains every source pixel the window measured).
    */
   worstWindow: { ssim: number; x: number; y: number; size: number } | null;
   downsample: number;
@@ -340,12 +346,28 @@ function windowOrigins(extent: number, window: number): number[] {
 }
 
 /**
+ * First source pixel of block `index` on an axis of `extent` pixels split into
+ * `step`-pixel blocks on a `Math.ceil(extent / step)` grid.
+ *
+ * Blocks sit on the stride, except the last one on a non-multiple extent: it
+ * is anchored at the far edge (`extent - step`), overlapping the block before
+ * it, so the trailing 1..(step - 1) pixels are measured inside a full
+ * `step`-pixel block. A partial block averaged over only its real pixels would
+ * give each of them up to `step` times the weight of an interior pixel — a 1px
+ * rule on the last row of an A4 page would read like a 4px band. An extent
+ * shorter than one block keeps a single block over all of it.
+ */
+function blockStart(index: number, step: number, extent: number): number {
+  return Math.max(0, Math.min(index * step, extent - step));
+}
+
+/**
  * RGBA → luminance, downsampled by exact block mean.
  *
- * Uses `Math.ceil(dim / factor)` so trailing 1..(factor - 1) columns/rows on
- * non-multiple dimensions form partial edge blocks averaged over their actual
- * source pixels rather than being silently dropped. Reads RGB channels directly
- * (alpha is ignored, assuming opaque rendered pages).
+ * Uses `Math.ceil(dim / factor)` blocks so the trailing 1..(factor - 1)
+ * columns/rows on non-multiple dimensions are measured rather than silently
+ * dropped; the last block on such an axis is edge-anchored (see `blockStart`).
+ * Reads RGB channels directly (alpha is ignored, assuming opaque rendered pages).
  */
 export function toGray(
   rgba: Uint8Array | Buffer,
@@ -358,10 +380,10 @@ export function toGray(
   const h = Math.max(1, Math.ceil(height / step));
   const out = new Float32Array(w * h);
   for (let by = 0; by < h; by += 1) {
-    const yStart = by * step;
+    const yStart = blockStart(by, step, height);
     const yEnd = Math.min(height, yStart + step);
     for (let bx = 0; bx < w; bx += 1) {
-      const xStart = bx * step;
+      const xStart = blockStart(bx, step, width);
       const xEnd = Math.min(width, xStart + step);
       let sum = 0;
       let n = 0;
@@ -379,8 +401,8 @@ export function toGray(
 }
 
 /**
- * RGBA → downsampled linear-light RGB planes using exact partial-block
- * averaging on the same `Math.ceil(dim / factor)` grid as `toGray`.
+ * RGBA → downsampled linear-light RGB planes by exact block mean, on the same
+ * `Math.ceil(dim / factor)` grid with the same edge-anchored last block as `toGray`.
  * Reads RGB channels directly (alpha is ignored, assuming opaque rendered pages).
  */
 function toLinearRgb(
@@ -397,10 +419,10 @@ function toLinearRgb(
   const g = new Float64Array(size);
   const b = new Float64Array(size);
   for (let by = 0; by < h; by += 1) {
-    const yStart = by * step;
+    const yStart = blockStart(by, step, height);
     const yEnd = Math.min(height, yStart + step);
     for (let bx = 0; bx < w; bx += 1) {
-      const xStart = bx * step;
+      const xStart = blockStart(bx, step, width);
       const xEnd = Math.min(width, xStart + step);
       let sr = 0;
       let sg = 0;
@@ -543,6 +565,18 @@ function percentile95InPlace(values: Float64Array): number {
 }
 
 /**
+ * A window's origin on the downsampled grid, back in full-resolution pixels,
+ * clamped so the `window * downsample` box stays inside an `extent`-pixel axis.
+ * On a non-multiple extent the last grid window ends on the edge-anchored block
+ * (`blockStart`), so the unclamped `origin * downsample` box would run up to
+ * `downsample - 1` pixels past the edge; the clamped one covers the same
+ * measured pixels and stays in the image.
+ */
+function windowToSource(origin: number, window: number, downsample: number, extent: number): number {
+  return Math.max(0, Math.min(origin * downsample, extent - window * downsample));
+}
+
+/**
  * Compute CIE Lab ΔE (CIEDE2000 and CIE76) and chroma difference metrics over
  * two matching downsampled linear-RGB grids, including the worst `window × window`
  * region mapped back to full-resolution pixel coordinates.
@@ -552,6 +586,8 @@ function computeColorMetrics(
   outRgb: LinearRgbPlanes,
   window: number,
   downsample: number,
+  sourceWidth: number,
+  sourceHeight: number,
 ): PerceptualColorMetrics {
   const { width, height } = refRgb;
   const total = width * height;
@@ -618,8 +654,8 @@ function computeColorMetrics(
           deltaE2000: meanWinDe2000,
           deltaE76: meanWinDe76,
           chromaDiff: meanWinChroma,
-          x: wx * downsample,
-          y: wy * downsample,
+          x: windowToSource(wx, window, downsample, sourceWidth),
+          y: windowToSource(wy, window, downsample, sourceHeight),
           size: window * downsample,
         };
       }
@@ -726,14 +762,14 @@ export function perceptualSimilarity(
     };
   }
   const ssim = Math.max(0, Math.min(1, mean));
-  const color = computeColorMetrics(refRgb, outRgb, window, downsample);
+  const color = computeColorMetrics(refRgb, outRgb, window, downsample, reference.width, reference.height);
   return {
     ssim: round4(ssim),
     worstWindow: {
       ssim: round4(worst.ssim),
-      // Back in the full-resolution image's pixels.
-      x: worst.x * downsample,
-      y: worst.y * downsample,
+      // Back in the full-resolution image's pixels, inside the image.
+      x: windowToSource(worst.x, window, downsample, reference.width),
+      y: windowToSource(worst.y, window, downsample, reference.height),
       size: worst.size * downsample,
     },
     downsample,

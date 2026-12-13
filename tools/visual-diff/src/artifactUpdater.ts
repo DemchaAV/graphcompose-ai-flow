@@ -169,7 +169,8 @@ export function renderClassificationMarkdown(stats: VisualDiffStats): string {
             ? [
                 `- color deltaE2000: mean \`${stats.perceptual.color.meanDeltaE2000}\`, p95 \`${stats.perceptual.color.p95DeltaE2000}\`, max \`${stats.perceptual.color.maxDeltaE2000}\` (CIE76 mean \`${stats.perceptual.color.meanDeltaE76}\`, max \`${stats.perceptual.color.maxDeltaE76}\`)`,
                 `- chroma diff: mean \`${stats.perceptual.color.meanChromaDiff}\`, p95 \`${stats.perceptual.color.p95ChromaDiff}\`, max \`${stats.perceptual.color.maxChromaDiff}\``,
-                ...(stats.perceptual.color.worstWindow
+                // A worst window with zero difference names no place to look.
+                ...(stats.perceptual.color.worstWindow && stats.perceptual.color.worstWindow.deltaE2000 > 0
                   ? [
                       `- worst color window: deltaE2000 \`${stats.perceptual.color.worstWindow.deltaE2000}\`, chroma diff \`${stats.perceptual.color.worstWindow.chromaDiff}\` at (${stats.perceptual.color.worstWindow.x}, ${stats.perceptual.color.worstWindow.y}), ${stats.perceptual.color.worstWindow.size}px`,
                     ]
