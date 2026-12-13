@@ -48,7 +48,7 @@ import { provider as claudeCode } from "./providers/claude-code.mjs";
 import { provider as gemini } from "./providers/gemini.mjs";
 import { describeWorkspaceLine, installRoot, projectDir as workspaceProjectDir, resolveWorkspace } from "../lib/workspace.mjs";
 import { loadPipelineConfig } from "../lib/pipeline-config.mjs";
-import { compareLines } from "../lib/version-resolver.mjs";
+import { availableSkillPacks } from "../lib/version-resolver.mjs";
 import { packSymbols } from "../lib/pack-surface.mjs";
 import { startRun } from "../lib/run-telemetry.mjs";
 
@@ -538,17 +538,28 @@ function runBaseline() {
   // which makes that rule silent rather than wrong — and reading one layout of
   // three made it silent for every bundle-imported line, which is why the
   // reading is delegated rather than repeated here.
+  //
+  // Silent for the rule, never silent to the reader. This lookup once read an
+  // identifier the module never declared; the catch swallowed the ReferenceError
+  // and every baseline since was counted without the rule, with nothing on
+  // screen to say so. The count still completes, and stderr says why it is short.
   let primitives = new Set();
   try {
-    const versionsDir = path.join(repoRoot, "skills", "versions");
-    const packs = fs
-      .readdirSync(versionsDir, { withFileTypes: true })
-      .filter((e) => e.isDirectory() && e.name.startsWith("graphcompose-"))
-      .map((e) => e.name)
-      .sort((a, b) => compareLines(a.slice(13), b.slice(13)));
-    primitives = packSymbols(path.join(versionsDir, packs[packs.length - 1])) ?? new Set();
-  } catch {
-    /* telemetry never fails the work it measures */
+    const install = installRoot();
+    const [newest] = availableSkillPacks(install);
+    if (!newest) {
+      throw new Error(`no graphcompose-<line> pack in ${path.join(install, "skills", "versions")}`);
+    }
+    const packDir = path.join(install, newest.path);
+    const symbols = packSymbols(packDir);
+    if (!symbols) throw new Error(`no allow-list in ${packDir}`);
+    primitives = symbols;
+  } catch (error) {
+    // Telemetry never fails the work it measures: the count goes on without the rule.
+    process.stderr.write(
+      `[telemetry] newest pack unreadable (${error?.message ?? error}); ` +
+        "the pack-gated manual-semantic-pattern rule is off for this count\n",
+    );
   }
 
   const { projects, totals } = workspaceBaseline(workspace.projectsDir, { primitives });

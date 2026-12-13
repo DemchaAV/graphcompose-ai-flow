@@ -19,18 +19,31 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 import { projectBaseline, workspaceBaseline } from "../telemetry/baseline.mjs";
+import { packSymbols } from "../lib/pack-surface.mjs";
+import { availableSkillPacks } from "../lib/version-resolver.mjs";
 
-function tempDir(label) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `gcbase-${label}-`));
-  process.on("exit", () => {
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+
+// One exit handler for every temp dir: a listener per dir passed Node's limit of
+// ten and printed a MaxListenersExceededWarning into the test output.
+const tempDirs = [];
+process.on("exit", () => {
+  for (const dir of tempDirs) {
     try {
       fs.rmSync(dir, { recursive: true, force: true });
     } catch {
       /* best effort */
     }
-  });
+  }
+});
+
+function tempDir(label) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `gcbase-${label}-`));
+  tempDirs.push(dir);
   return dir;
 }
 
@@ -185,4 +198,131 @@ test("an unreadable revision costs the caller nothing", () => {
   const b = projectBaseline(dir);
   assert.equal(b.revisions, 1);
   assert.equal(b.approved, 0, "an unparseable record contributes nothing rather than throwing");
+});
+
+// ------------------------------------------------------- the CLI, end to end ---
+//
+// The pinned-pack lookup lives in `run-metrics.mjs baseline`, not in the module
+// the tests above import, so only a spawned command exercises it. It once read
+// an identifier the module never declared; the catch around it swallowed the
+// ReferenceError, and every baseline since was counted with the pack-gated rule
+// off — exit 0, valid JSON, nothing on screen. These tests hold the outcome.
+
+/** A method that draws a vertical rule beside three markers: a timeline by hand. */
+const TIMELINE_BY_HAND = [
+  "class T {",
+  "    private void history(SectionBuilder section) {",
+  "        section.addShape(s -> s.vertical(2));",
+  "        section.addCircle(c -> c.radius(3));",
+  "        section.addCircle(c -> c.radius(3));",
+  "        section.addCircle(c -> c.radius(3));",
+  "    }",
+  "}",
+  "",
+].join("\n");
+
+/** A workspace root, for `--root`, with one project whose only revision is `source`. */
+function workspaceDrawing(source, label) {
+  const root = tempDir(label);
+  const revisionDir = path.join(root, "projects", "timeline-by-hand", "revisions", "revision-001");
+  write(path.join(revisionDir, "revision.json"), { id: "revision-001", status: "DRAFT" });
+  write(path.join(revisionDir, "Template.java"), source);
+  return root;
+}
+
+function baselineCli(script, root) {
+  // NODE_OPTIONS cleared so a developer's warning flags cannot write to the
+  // stderr these tests read.
+  const result = spawnSync(process.execPath, [script, "baseline", "--json", "--root", root], {
+    encoding: "utf8",
+    env: { ...process.env, NODE_OPTIONS: "" },
+  });
+  return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+}
+
+/**
+ * The telemetry scripts in a root of their own, so the install root the lookup
+ * resolves is one this test controls. `packs` maps a pack directory name to its
+ * `api-surface.json` document, or to null for a directory with no allow-list;
+ * `packs` itself null leaves `skills/versions/` out. Copying `scripts/lib` and
+ * `scripts/telemetry` assumes `run-metrics.mjs` imports nothing outside them.
+ */
+function installWithPacks(label, packs) {
+  const root = tempDir(label);
+  for (const dir of ["lib", "telemetry"]) {
+    fs.cpSync(path.join(repoRoot, "scripts", dir), path.join(root, "scripts", dir), { recursive: true });
+  }
+  const versionsDir = path.join(root, "skills", "versions");
+  if (packs !== null) fs.mkdirSync(versionsDir, { recursive: true });
+  for (const [name, surface] of Object.entries(packs ?? {})) {
+    fs.mkdirSync(path.join(versionsDir, name), { recursive: true });
+    if (surface) write(path.join(versionsDir, name, "api-surface.json"), surface);
+  }
+  return path.join(root, "scripts", "telemetry", "run-metrics.mjs");
+}
+
+const surfaceWith = (...members) => ({
+  packages: [{ types: [{ name: "SectionBuilder", members: members.map((name) => ({ name })) }] }],
+});
+
+test("baseline reads the installed newest pack, so the pack-gated rule reports a hand-drawn timeline", () => {
+  // The precondition, checked rather than assumed: the newest tracked pack
+  // declares the primitive the rule is gated on.
+  const [newest] = availableSkillPacks(repoRoot);
+  assert.ok(newest, "no tracked pack");
+  assert.ok(packSymbols(path.join(repoRoot, newest.path))?.has("addTimeline"), `${newest.path} lacks addTimeline`);
+
+  const result = baselineCli(
+    path.join(repoRoot, "scripts", "telemetry", "run-metrics.mjs"),
+    workspaceDrawing(TIMELINE_BY_HAND, "cli-real"),
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "", "the installed pack is readable, so nothing is said about it");
+  const { totals, projects } = JSON.parse(result.stdout);
+  assert.equal(projects.length, 1);
+  assert.equal(totals.byKind["manual-semantic-pattern"], 1, result.stdout);
+});
+
+test("baseline gates the rule on the pack it read: a pack without the primitive reports nothing", () => {
+  // Before the primitive existed, the hand-drawn timeline was the right way to
+  // build one. The rule must follow the pack, not fire on every count.
+  const script = installWithPacks("cli-gated", {
+    "graphcompose-1.0": surfaceWith("addTimeline"),
+    "graphcompose-1.10": surfaceWith("addParagraph"),
+  });
+  const result = baselineCli(script, workspaceDrawing(TIMELINE_BY_HAND, "cli-gated-ws"));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  assert.equal(JSON.parse(result.stdout).totals.byKind["manual-semantic-pattern"], undefined);
+
+  // The newest pack declaring it turns the rule on. 1.10 is newer than 1.9, and
+  // a directory whose name is not a version line is not a pack at all.
+  const withPrimitive = installWithPacks("cli-gated-on", {
+    "graphcompose-1.9": surfaceWith("addParagraph"),
+    "graphcompose-1.10": surfaceWith("addTimeline"),
+    "graphcompose-next": null,
+  });
+  const on = baselineCli(withPrimitive, workspaceDrawing(TIMELINE_BY_HAND, "cli-gated-on-ws"));
+  assert.equal(on.status, 0, on.stderr);
+  assert.equal(JSON.parse(on.stdout).totals.byKind["manual-semantic-pattern"], 1, on.stdout);
+});
+
+test("baseline without a readable pack still counts, and says on stderr that the rule is off", () => {
+  // Telemetry never fails the work it measures — but a count made without the
+  // rule must not look like a count made with it.
+  const cases = [
+    { label: "cli-no-versions-dir", packs: null, reason: /no graphcompose-<line> pack/ },
+    { label: "cli-no-pack", packs: {}, reason: /no graphcompose-<line> pack/ },
+    { label: "cli-no-allow-list", packs: { "graphcompose-2.0": null }, reason: /no allow-list/ },
+  ];
+  for (const { label, packs, reason } of cases) {
+    const result = baselineCli(installWithPacks(label, packs), workspaceDrawing(TIMELINE_BY_HAND, `${label}-ws`));
+    assert.equal(result.status, 0, `${label}: ${result.stderr}`);
+    assert.match(result.stderr, /newest pack unreadable/, label);
+    assert.match(result.stderr, /manual-semantic-pattern rule is off/, label);
+    assert.match(result.stderr, reason, label);
+    const { totals } = JSON.parse(result.stdout);
+    assert.equal(totals.projects, 1, `${label}: the count completes`);
+    assert.equal(totals.byKind["manual-semantic-pattern"], undefined, label);
+  }
 });
