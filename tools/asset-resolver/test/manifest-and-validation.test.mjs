@@ -1047,14 +1047,16 @@ test("images[] names: dotted tokens, stem collisions, and provenance that is not
     const imagesDir = path.join(revisionDir, "assets", "images");
     fs.mkdirSync(imagesDir, { recursive: true });
     fs.writeFileSync(path.join(imagesDir, "header.portrait.png"), Buffer.from("PORTRAIT"));
+    fs.writeFileSync(path.join(revisionDir, "crop-base.png"), Buffer.from("A FILE, NOT A DIRECTORY"));
     const logs = [];
     const results = await resolveImages(
       [
         { token: "header.portrait" },
         // Provenance that cannot be a file on this system: a "directory" under a
         // file name, and a segment longer than any file system allows.
-        { id: "crop", source: "header.portrait.png/crop-top-right" },
-        { id: "long", source: `refs/${"x".repeat(300)}.png` },
+        // On POSIX these lstat to ENOTDIR and ENAMETOOLONG; on Windows to ENOENT.
+        { id: "crop", source: "crop-base.png/crop-top-right" },
+        { id: "long", source: `${"x".repeat(300)}.png` },
       ],
       revisionDir,
       imagesDir,
