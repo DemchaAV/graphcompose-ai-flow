@@ -320,11 +320,24 @@ export function withFileLock(file, body, { retries = RETRY_DELAYS_MS } = {}) {
     }
   }
 
+  if (!held && !fs.existsSync(lock)) {
+    // The last attempt found the lock released, or took a stale one over, and
+    // the ladder ended there: the lock is free, so take it rather than report
+    // a writer who has gone.
+    try {
+      fs.mkdirSync(lock);
+      held = true;
+    } catch (cause) {
+      if (!CONTENDED.has(cause.code)) throw cause;
+      last = cause;
+      if (cause.code === "EEXIST") sawLock = true;
+    }
+  }
   if (!held) {
     // No lock directory ever seen, and mkdir kept refusing it: the path cannot
     // be locked (a read-only directory answers EACCES or EPERM for good).
     if (!sawLock && last) throw last;
-    // the lock is someone else's: never removed here
+    // the lock is someone else's: the failure path never removes it
     throw new FileLockTimeoutError({ file, lock, waitedMs: Date.now() - started, ageMs: age });
   }
   try {

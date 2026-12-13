@@ -92,15 +92,16 @@ function releaseTwiceIsHarmless(dir, before) {
 
 test("a lock nobody released is released when its process exits", () => {
   // The render runtime takes the lock and never calls release(): it relies on
-  // the exit listener, whichever way the process leaves.
+  // the exit listener, whichever way the process leaves — through
+  // process.exit, as here.
   const dir = tempDir("exit");
   const lib = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "lib", "project-lock.mjs")).href;
   const child = spawnSync(
     process.execPath,
-    ["--input-type=module", "-e", `import { acquireProjectLock } from ${JSON.stringify(lib)}; acquireProjectLock(process.argv[1]); process.stdout.write("held");`, dir],
+    ["--input-type=module", "-e", `import { acquireProjectLock } from ${JSON.stringify(lib)}; acquireProjectLock(process.argv[1]); process.stdout.write("held", () => process.exit(3));`, dir],
     { encoding: "utf8" },
   );
-  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.status, 3, child.stderr);
   assert.equal(child.stdout, "held");
   assert.ok(!fs.existsSync(path.join(dir, LOCK_FILE)), "the exiting process left its lock behind");
 });

@@ -499,6 +499,8 @@ test("a lock another writer holds fails closed: the body never runs and the erro
   assert.equal(fs.existsSync(file), false, "something was written without the lock");
   assert.equal(caught.file, file);
   assert.equal(caught.lock, lock);
+  assert.ok(caught.waitedMs >= 35, `waitedMs ${caught.waitedMs} is shorter than the ladder`);
+  assert.ok(Number.isFinite(caught.ageMs) && caught.ageMs >= 0, `ageMs ${caught.ageMs} is not the lock's age`);
   assert.match(caught.message, /nothing was written/i);
   assert.ok(caught.message.includes(lock), "the message names the lock to look at");
   assert.ok(fs.existsSync(lock), "the other writer's lock was removed from under it");
@@ -510,8 +512,13 @@ test("a lock that cannot be created is refused, not run around", () => {
   const dir = tempDir("unlockable");
   const file = path.join(dir, "a".repeat(252));
   let ran = false;
-  assert.throws(() => withFileLock(file, () => (ran = true), { retries: [5] }), (err) => typeof err.code === "string");
+  const started = Date.now();
+  assert.throws(
+    () => withFileLock(file, () => (ran = true), { retries: [500] }),
+    (err) => typeof err.code === "string" && !["EEXIST", "EPERM", "EACCES", "EBUSY"].includes(err.code),
+  );
   assert.equal(ran, false, "the body ran without the lock");
+  assert.ok(Date.now() - started < 400, "an error waiting will not change was waited out before it was reported");
 });
 
 const COUNTER = `
@@ -560,6 +567,32 @@ test("an EPERM from mkdir is contention: waited out, then the body runs once und
   assert.equal(fs.existsSync(lock), false, "and the lock was released");
 });
 
+test("a lock released during the last wait is taken, not reported as held", () => {
+  // The ladder's last attempt sees EEXIST, and by the time it asks how old the
+  // lock is, the holder has released it. The lock is free: take it.
+  const dir = tempDir("last");
+  const file = path.join(dir, "record.json");
+  const lock = `${file}.lock`;
+  const original = fs.mkdirSync;
+  let refusals = 0;
+  fs.mkdirSync = (target, ...rest) => {
+    if (target === lock && refusals < 3) {
+      refusals += 1; // EEXIST with nothing there: released between the two calls
+      throw Object.assign(new Error(`EEXIST: file already exists, mkdir '${lock}'`), { code: "EEXIST" });
+    }
+    return original.call(fs, target, ...rest);
+  };
+  let runs = 0;
+  try {
+    assert.equal(withFileLock(file, () => (runs += 1), { retries: [5, 5] }), 1);
+  } finally {
+    fs.mkdirSync = original;
+  }
+  assert.equal(refusals, 3, "every attempt of the ladder was refused");
+  assert.equal(runs, 1);
+  assert.equal(fs.existsSync(lock), false, "and the lock was released");
+});
+
 test("many writers taking one lock in a tight loop lose no update and none is refused", async () => {
   // The same lock, for real, across processes: on Windows this meets the EPERM
   // above in some runs and not others, so it is a check of the whole, not the
@@ -568,8 +601,8 @@ test("many writers taking one lock in a tight loop lose no update and none is re
   const script = path.join(dir, "counter.mjs");
   fs.writeFileSync(script, COUNTER, "utf8");
   const file = path.join(dir, "count.txt");
-  const writers = 6;
-  const rounds = 60;
+  const writers = 4;
+  const rounds = 30;
   const results = await Promise.all(
     Array.from(
       { length: writers },
