@@ -1208,3 +1208,116 @@ export function computeIterationStatus({ projectDir, config, revisionId = null, 
     reasons,
   };
 }
+
+/**
+ * May the loop open another autonomous pass?
+ *
+ * One decision, read from the status {@link computeIterationStatus} returns —
+ * the same object `iterate-status --json` prints. `pass --open` applies it;
+ * anything else that has to decide whether a pass may open should ask it too,
+ * rather than re-derive the arithmetic. Pure: it reads nothing but `budget`.
+ *
+ * ## Why
+ *
+ * `pass --open` gated on `remaining.iterations` alone. That count is
+ * `maxIterations - agentIterations` and never includes an extension: when a
+ * converging loop reaches the ceiling, {@link computeIterationStatus} grants
+ * one (`grantedExtension`, verdict left at REVISE) while `remaining.iterations`
+ * reads 0 — so the pass the verdict had just granted was refused. And the
+ * verdict itself went unread, so a BLOCKED loop (three compile failures in a
+ * row) or one the same-cause bound had stopped with iterations to spare still
+ * opened the next pass.
+ *
+ * The rules, first match wins:
+ *
+ *   1. no readable status          refused, `NO_STATUS` — a bound that cannot
+ *                                  be read has not been checked
+ *   2. the revision is APPROVED    open: a pass from an approved revision
+ *                                  starts a new loop (the chain stops at an
+ *                                  APPROVED ancestor), so the verdict and the
+ *                                  spending of the loop that ended in the
+ *                                  approval do not bind it. Only the
+ *                                  revision the status is about counts
+ *                                  (`chain`'s last entry is that revision)
+ *   3. verdict BLOCKED             refused, `BLOCKED`
+ *   4. verdict CONVERGENCE_LIMIT_REACHED
+ *                                  refused, whatever count is left: the
+ *                                  same-cause bound reaches it early. Today
+ *                                  only that bound and the iteration limit
+ *                                  reach it; any other source still refuses,
+ *                                  with its failure category as the why
+ *   5. `remaining.iterations > 0`  open
+ *   6. an extension granted on this status
+ *                                  open — the pass the extension is for. A
+ *                                  grant left is checked too, defensively:
+ *                                  computeIterationStatus only grants one when
+ *                                  a grant is left
+ *   7. otherwise                   refused, `CONVERGENCE_LIMIT_REACHED`. The
+ *                                  count is the fact even when the verdict
+ *                                  reads READY_FOR_APPROVAL: READY skips the
+ *                                  bounds, so a loop that over-ran its budget
+ *                                  can still carry it
+ *
+ * Passes the user asked for are not this function's business: the caller
+ * exempts them (`pass --open --report`), as {@link computeIterationStatus}
+ * already leaves them uncharged.
+ *
+ * @param {object|null|undefined} budget the iteration status of the revision
+ *   the next pass would branch from
+ * @returns {{
+ *   open: boolean,
+ *   refusal: null | "NO_STATUS" | "BLOCKED" | "CONVERGENCE_LIMIT_REACHED",
+ *   extension: boolean,
+ *   why: string | null,
+ * }} `extension` is true when the pass opens on a granted extension rather
+ *   than on the base budget; `why` is one line naming the bound, for the
+ *   refusal message, and null when the pass opens
+ */
+/** Focus ids computeIterationStatus puts in place of a named mismatch. */
+const SYNTHETIC_FOCUS = Object.freeze(["unmeasured-render", "edited-after-review"]);
+
+export function canOpenNextPass(budget) {
+  const refuse = (refusal, why) => ({ open: false, refusal, extension: false, why });
+  const left = budget?.remaining?.iterations;
+  if (!budget || typeof budget !== "object" || !Number.isFinite(left)) {
+    return refuse("NO_STATUS", "there is no loop status to read the budget from");
+  }
+
+  const spent =
+    `it has spent its iteration budget (${budget.agentIterations ?? "?"}/${budget.limits?.maxIterations ?? "?"}` +
+    (budget.remaining.iterationGrants === 0 && budget.limits?.maxIterationGrants
+      ? `, all ${budget.limits.maxIterationGrants} extensions spent)`
+      : ")");
+
+  const target = Array.isArray(budget.chain) ? budget.chain[budget.chain.length - 1] : null;
+  if (target && target.id === budget.revision && target.status === "APPROVED") {
+    return { open: true, refusal: null, extension: false, why: null };
+  }
+  if (budget.verdict === "BLOCKED") {
+    return refuse("BLOCKED", `failure category ${budget.failureCategory ?? "(none recorded)"}`);
+  }
+  if (budget.verdict === "CONVERGENCE_LIMIT_REACHED") {
+    // `largestMismatch` is replaced by a synthetic focus while the latest
+    // render is unmeasured or edited after review; the cause the bound counted
+    // is then the latest review's own mismatch.
+    const synthetic = SYNTHETIC_FOCUS.includes(budget.largestMismatch);
+    const cause = budget.rootCause ?? (synthetic ? budget.chain?.at?.(-1)?.mismatch : budget.largestMismatch);
+    if (budget.failureCategory === "VISUAL_MISMATCH" && budget.remaining.sameMismatch === 0 && cause) {
+      return refuse(
+        "CONVERGENCE_LIMIT_REACHED",
+        `"${cause}" has survived ${budget.sameMismatchAttempts}/${budget.limits?.maxSameMismatchAttempts ?? "?"} ` +
+          "attempts at one cause",
+      );
+    }
+    if (budget.failureCategory === "ITERATION_LIMIT" || left <= 0) {
+      return refuse("CONVERGENCE_LIMIT_REACHED", spent);
+    }
+    return refuse("CONVERGENCE_LIMIT_REACHED", `it reached a loop bound (${budget.failureCategory ?? "no failure category"})`);
+  }
+
+  if (left > 0) return { open: true, refusal: null, extension: false, why: null };
+  if (budget.grantedExtension && budget.remaining.iterationGrants > 0) {
+    return { open: true, refusal: null, extension: true, why: null };
+  }
+  return refuse("CONVERGENCE_LIMIT_REACHED", spent);
+}

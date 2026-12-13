@@ -34,6 +34,8 @@
  * the same on a dev machine, in CI, and inside an installed harness.
  */
 
+import { join, parse } from 'node:path';
+
 import { PNG } from 'pngjs';
 import pixelmatch from 'pixelmatch';
 
@@ -64,6 +66,12 @@ export interface RegionDiffEntry {
   id: string;
   label?: string;
   role?: string;
+  /**
+   * The page this region was measured on. Set by `runMultiPageRegionDiff`
+   * only; a single-page `runRegionDiff` result leaves it out, so its output
+   * is what it has always been.
+   */
+  page?: number;
   /** The rect actually compared, in the output image's pixels. */
   rect: { x: number; y: number; w: number; h: number };
   totalPx: number;
@@ -105,6 +113,22 @@ export interface RegionDiffOptions {
   includeAA?: boolean;
 }
 
+/**
+ * Refuse a pixelmatch threshold outside `[0, 1]`.
+ *
+ * pixelmatch squares the threshold and compares with `>`, so a value it was
+ * never meant to take does not fail: NaN, 2 and Infinity count nothing, and
+ * -1 squares to 1, the most lenient setting there is. Measured on a
+ * black-against-white page, every one of them reported 0 mismatched pixels.
+ * The CLI has always refused them; a library caller got a gate that passed
+ * everything.
+ */
+export function assertThreshold(threshold: number): void {
+  if (typeof threshold !== 'number' || !Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
+    throw new RangeError(`threshold must be a number between 0 and 1, got ${String(threshold)}`);
+  }
+}
+
 /** Project fractional bounds onto an image and clamp to at least one pixel. */
 function rectOf(bounds: FractionalBounds, width: number, height: number) {
   const x0 = Math.max(0, Math.min(width - 1, Math.floor(bounds.x * width)));
@@ -143,6 +167,7 @@ export function runRegionDiff(
 ): RegionDiffResult {
   const threshold = options.threshold ?? 0.1;
   const includeAA = options.includeAA ?? false;
+  assertThreshold(threshold);
 
   const scaled = scaleTo(reference, output.width, output.height);
   const pageTotalPx = output.width * output.height;
@@ -270,6 +295,137 @@ export function regionsOfPage(analysis: unknown, page = 1): RegionSpec[] {
       bounds:
         typeof r.bounds === 'object' && r.bounds !== null ? (r.bounds as FractionalBounds) : undefined,
     }));
+}
+
+/**
+ * The pages a visual-analysis.json has regions on, ascending.
+ *
+ * Read off the same `page ?? 1` rule `regionsOfPage` selects by, so a page
+ * listed here is a page `regionsOfPage` returns regions for. A `page` that is
+ * not a positive integer is left out — the schema forbids it — and
+ * `unpagedRegions` names those regions, so a caller can refuse rather than
+ * measure a document with a region on no page.
+ */
+export function pagesOfAnalysis(analysis: unknown): number[] {
+  const pages = new Set<number>();
+  for (const region of idRegions(analysis)) {
+    const page = region.page ?? 1;
+    if (isPage(page)) pages.add(page);
+  }
+  return [...pages].sort((a, b) => a - b);
+}
+
+/**
+ * Ids of regions whose `page` no page number selects: not a positive integer.
+ *
+ * Measuring every page and quietly leaving these out would report them as
+ * nothing at all, which on a gate reads the same as a region that matched.
+ */
+export function unpagedRegions(analysis: unknown): string[] {
+  return idRegions(analysis)
+    .filter((region) => !isPage(region.page ?? 1))
+    .map((region) => region.id);
+}
+
+function idRegions(analysis: unknown): Array<{ id: string; page?: unknown }> {
+  const regions = (analysis as { regions?: unknown })?.regions;
+  if (!Array.isArray(regions)) return [];
+  return regions.filter(
+    (r): r is { id: string; page?: unknown } => typeof (r as { id?: unknown })?.id === 'string',
+  );
+}
+
+function isPage(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1;
+}
+
+/**
+ * The file that holds `page` of a page-1 image path.
+ *
+ * Page 1 keeps its own name; page N inserts `-page-N` before the extension.
+ * It is the naming `scripts/lib/page-pairs.mjs` and the renderer use for the
+ * images a revision holds — `output.png` → `output-page-2.png`,
+ * `reference-scaled.png` → `reference-scaled-page-2.png` — and for the
+ * project's default `reference.png` → `reference-page-2.png`. A project whose
+ * page-1 reference has another name still calls page N `reference-page-N.png`,
+ * which this rule does not produce; the caller then finds no file and says so.
+ */
+export function pageFile(page1Path: string, page: number): string {
+  if (!isPage(page)) throw new RangeError(`page must be a positive integer, got ${String(page)}`);
+  if (page === 1) return page1Path;
+  const { dir, name, ext } = parse(page1Path);
+  return join(dir, `${name}-page-${page}${ext}`);
+}
+
+/** One page's image pair. */
+export interface PageImages {
+  page: number;
+  reference: LoadedPng;
+  output: LoadedPng;
+}
+
+/** One page's result: a `RegionDiffResult` that knows its page. */
+export interface PageRegionDiffResult extends RegionDiffResult {
+  page: number;
+}
+
+export interface MultiPageRegionDiffResult {
+  threshold: number;
+  includeAA: boolean;
+  /** One result per page, ascending, each measured against its own images. */
+  pages: PageRegionDiffResult[];
+}
+
+/**
+ * `runRegionDiff` on every page of a multi-page document.
+ *
+ * Each page is its own comparison — its own scaled reference, its own page
+ * total, its own shares and ranking — because a share of the diff only means
+ * something against the page it was cut from. Every entry carries its `page`.
+ *
+ * Refuses a region whose page has no image pair, and two pairs for one page:
+ * a region measured against no image, or against the wrong one, is a region
+ * nothing looked at that still reports a number.
+ */
+export function runMultiPageRegionDiff(
+  pages: PageImages[],
+  regions: RegionSpec[],
+  options: RegionDiffOptions = {},
+): MultiPageRegionDiffResult {
+  const threshold = options.threshold ?? 0.1;
+  const includeAA = options.includeAA ?? false;
+  assertThreshold(threshold);
+
+  const byPage = new Map<number, PageImages>();
+  for (const images of pages) {
+    if (!isPage(images.page)) {
+      throw new RangeError(`page must be a positive integer, got ${String(images.page)}`);
+    }
+    if (byPage.has(images.page)) throw new Error(`page ${images.page} is given more than once`);
+    byPage.set(images.page, images);
+  }
+
+  const orphans = regions.filter((region) => !byPage.has(region.page ?? 1));
+  if (orphans.length) {
+    throw new Error(
+      `no images for the page of region(s): ` +
+        orphans.map((region) => `${region.id} (page ${String(region.page ?? 1)})`).join(', '),
+    );
+  }
+
+  const results = [...byPage.values()]
+    .sort((a, b) => a.page - b.page)
+    .map((images): PageRegionDiffResult => {
+      const own = regions.filter((region) => (region.page ?? 1) === images.page);
+      const result = runRegionDiff(images.reference, images.output, own, { threshold, includeAA });
+      return {
+        page: images.page,
+        ...result,
+        regions: result.regions.map((entry) => ({ ...entry, page: images.page })),
+      };
+    });
+
+  return { threshold, includeAA, pages: results };
 }
 
 /** Decode a PNG buffer into the shape the diff functions take. */

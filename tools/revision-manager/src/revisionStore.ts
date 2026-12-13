@@ -24,7 +24,7 @@ import {
 } from './paths.js';
 import { readJson, writeJsonAtomic, pathExists } from './json.js';
 import { CURRENT_SCHEMA_VERSION } from './types.js';
-import type { Revision } from './types.js';
+import type { Revision, TemplateProject } from './types.js';
 
 export { REVISION_ID_RE, InvalidRevisionIdError, assertValidRevisionId, isValidRevisionId };
 
@@ -216,4 +216,95 @@ export async function copyRevisionFile(
   await fs.mkdir(path.dirname(dst), { recursive: true });
   await fs.copyFile(src, dst);
   return true;
+}
+
+/** Fallback Java template filename written by the flow (`scripts/lib/template-source.mjs`). */
+export const FLOW_TEMPLATE_NAME = 'generated-template.java';
+
+const SAFE_JAVA_IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+export interface ResolvedRevisionTemplate {
+  /** Single filename inside the revision folder (e.g. `GeneratedCvTemplate.java`). */
+  filename: string;
+  /** Absolute path to the resolved Java template file. */
+  filePath: string;
+}
+
+/**
+ * Whether a filename names a `.java` file directly inside a revision folder:
+ * no path separator of either platform, no drive or stream colon, no NUL, and
+ * no `..` anywhere, so it can never resolve outside the folder.
+ */
+export function isSafeSingleJavaFilename(filename: string): boolean {
+  if (!filename.endsWith('.java') || filename === '.java') return false;
+  return !/[\\/:\0]/.test(filename) && !filename.includes('..');
+}
+
+/**
+ * Derive `<SimpleClassName>.java` from `project.render?.templateClass`
+ * (accepting simple class names or FQCNs such as `com.example.MyTemplate`).
+ * Returns `null` when absent or when any segment is not a Java identifier.
+ */
+export function canonicalTemplateFilename(
+  templateClass: string | undefined | null,
+): string | null {
+  if (typeof templateClass !== 'string') return null;
+  // Every dot-separated segment must be a Java identifier, which already rules
+  // out separators, empty segments (`..`) and anything else a path could use.
+  const segments = templateClass.trim().split('.');
+  if (segments.some((seg) => !SAFE_JAVA_IDENTIFIER_RE.test(seg))) {
+    return null;
+  }
+  return `${segments[segments.length - 1]}.java`;
+}
+
+/**
+ * Resolve the file a revision's template lives in. The first and last steps
+ * are the harness's (`scripts/lib/template-source.mjs` and the render pom
+ * choose between the public class's name and the flow's name, in that order);
+ * the revision's own `artifacts.template` label is consulted between them:
+ *   1. `<SimpleClassName>.java` derived from `project.render?.templateClass`
+ *   2. `revision.artifacts.template`, when it is a safe single `.java` filename
+ *   3. `generated-template.java`
+ *
+ * Returns the first candidate that is a regular file in the revision folder,
+ * or `null` when none is.
+ */
+export async function resolveRevisionTemplate(
+  projectRoot: string,
+  revisionId: string,
+  project: Pick<TemplateProject, 'render'>,
+  revision: Pick<Revision, 'artifacts'>,
+): Promise<ResolvedRevisionTemplate | null> {
+  const revDir = path.resolve(revisionDirPath(projectRoot, revisionId));
+  const candidates: string[] = [];
+  const pushUnique = (name: string | null) => {
+    if (name && !candidates.includes(name)) candidates.push(name);
+  };
+
+  pushUnique(canonicalTemplateFilename(project.render?.templateClass));
+
+  const canonicalizedArtifacts = canonicaliseArtifacts(revision.artifacts);
+  const artifactTemplate = canonicalizedArtifacts.template;
+  if (typeof artifactTemplate === 'string') {
+    const trimmed = artifactTemplate.trim();
+    if (isSafeSingleJavaFilename(trimmed)) {
+      pushUnique(trimmed);
+    }
+  }
+
+  pushUnique(FLOW_TEMPLATE_NAME);
+
+  for (const filename of candidates) {
+    const filePath = path.join(revDir, filename);
+    try {
+      const stat = await fs.stat(filePath);
+      if (stat.isFile()) {
+        return { filename, filePath };
+      }
+    } catch {
+      // Candidate absent; try next precedence entry.
+    }
+  }
+  return null;
 }
