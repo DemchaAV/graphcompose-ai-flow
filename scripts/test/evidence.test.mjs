@@ -143,9 +143,8 @@ test("matching page counts are not PAGINATION", () => {
   const pkg = runEvidence({ pageCount: 1, totalPages: 1 });
   assert.notEqual(pkg.cause, "PAGINATION");
   assert.equal(pkg.prohibition ?? null, null);
-  // The snapshot loaded and owns the region, so the render's count was read:
-  // the verdict is not PAGINATION because the counts agree, not because
-  // there was nothing to compare.
+  // The snapshot loaded and owns the region, so the render had a page count
+  // to compare; the two PAGINATION cases above prove that count is read.
   assert.equal(pkg.layout?.path, "Document[0]/Header[0]");
 });
 
