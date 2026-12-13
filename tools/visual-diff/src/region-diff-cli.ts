@@ -20,10 +20,13 @@
  * first. (A project whose page-1 reference has its own name, not
  * reference.png, still names page N `reference-page-N.png`; pass the scaled
  * copies, or run one page at a time.) `--changed` then holds across every
- * page, and an id names its region on every page it appears on. `--write`
- * writes page 1 to region-diff-stats.json, as a one-page run does, and page N
- * to region-diff-stats-page-N.json, and removes the stats files of pages this
- * run did not measure, so the folder holds exactly one run's pages.
+ * page, and an id names its region on every page it appears on. A page with
+ * no regions in the analysis is not measured: there is nothing on it to cut.
+ * `--write` writes page 1 to region-diff-stats.json, as a one-page run does,
+ * and page N to region-diff-stats-page-N.json, and removes the
+ * region-diff-stats-page-N.json files of pages this run did not measure, so
+ * no page past the first is left over from a longer render. It never removes
+ * region-diff-stats.json, which render-and-diff writes and evidence reads.
  * `--page N` with N > 1 writes the suffixed file too: it used to overwrite
  * page 1's region-diff-stats.json, which every reader of that file takes for
  * page 1.
@@ -328,16 +331,18 @@ function printPage(result: RegionDiffResult, heading: string): void {
 }
 
 /**
- * After `--page all --write`, remove the stats files of pages this run did not
- * measure. A page-3 file left by an earlier, longer render, or a page-1 file
- * when page 1 has no regions now, would sit beside this run's files and read
- * as part of it.
+ * After `--page all --write`, remove the region-diff-stats-page-N.json files
+ * of pages this run did not measure. A page-3 file left by an earlier, longer
+ * render would sit beside this run's files and read as part of it. Page 1's
+ * region-diff-stats.json is never removed: the pipeline writes it and evidence
+ * reads it, and a run over a narrower set of regions must not delete it.
  */
 async function removeStalePages(dir: string, outcomes: PageOutcome[], quiet: boolean): Promise<void> {
   const measured = new Set(outcomes.map(({ job }) => statsFileOf(job.page)));
   const names = await readdir(dir);
   for (const name of names) {
-    const ours = name === STATS_FILE || /^region-diff-stats-page-\d+\.json$/.test(name);
+    // Exactly the names statsFileOf writes past page 1: no leading zero, no 1.
+    const ours = /^region-diff-stats-page-([2-9]|[1-9]\d+)\.json$/.test(name);
     if (!ours || measured.has(name)) continue;
     const file = resolve(dir, name);
     await rm(file, { force: true });

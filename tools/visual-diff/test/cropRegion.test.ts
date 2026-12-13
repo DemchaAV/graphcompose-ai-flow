@@ -231,6 +231,8 @@ describe('crop-region CLI on a multi-page revision', () => {
     expect(run.status).toBe(0);
     const json = JSON.parse(run.stdout);
     expect(json.page).toBe(2);
+    // The page is in the crop's name, so page 1's crop of the same id survives.
+    expect(json.crops.output.path).toBe(join(rev, 'crops', 'cont-page-2-output.png'));
     expect(firstPixel(json.crops.output.path)).toEqual([...COLOUR.outputPage2]);
     expect(firstPixel(json.crops.reference.path)).toEqual([...COLOUR.scaledPage2]);
   });
@@ -321,6 +323,60 @@ describe('crop-region CLI on a multi-page revision', () => {
     const noBounds = runToolCli('crop-region-cli.ts', ['--revision', rev, '--region', 'x']);
     expect(noBounds.status).toBe(1);
     expect(noBounds.stderr).toMatch(/has no bounds in visual-analysis\.json/);
+  });
+
+  it('refuses an id that is on two pages unless --page says which', () => {
+    const rev = revision(ALL, [
+      { id: 'header', bounds: BOUNDS },
+      { id: 'header', page: 2, bounds: { x: 0, y: 0, w: 0.5, h: 0.5 } },
+    ]);
+    const bare = runToolCli('crop-region-cli.ts', ['--revision', rev, '--region', 'header']);
+    expect(bare.status).toBe(1);
+    expect(bare.stderr).toMatch(/is on pages 1, 2 of visual-analysis\.json; pass --page/);
+
+    const two = runToolCli('crop-region-cli.ts', ['--revision', rev, '--region', 'header', '--page', '2']);
+    expect(two.status).toBe(0);
+    const json = JSON.parse(two.stdout);
+    expect(json.page).toBe(2);
+    expect(json.bounds).toEqual({ x: 0, y: 0, w: 0.5, h: 0.5 });
+    expect(firstPixel(json.crops.output.path)).toEqual([...COLOUR.outputPage2]);
+
+    const one = runToolCli('crop-region-cli.ts', ['--revision', rev, '--region', 'header', '--page', '1']);
+    expect(one.status).toBe(0);
+    expect(Object.keys(JSON.parse(one.stdout))).toEqual(['region', 'bounds', 'pad', 'crops']);
+    expect(firstPixel(JSON.parse(one.stdout).crops.output.path)).toEqual([...COLOUR.output]);
+  });
+
+  it('refuses a --page that is not a positive integer as usage', () => {
+    const rev = revision(ALL, [{ id: 'cont', page: 2, bounds: BOUNDS }]);
+    for (const page of ['0', '1.5', 'two']) {
+      const run = runToolCli('crop-region-cli.ts', ['--revision', rev, '--region', 'cont', '--page', page]);
+      expect(run.status).toBe(2);
+      expect(run.stderr).toMatch(/--page takes a positive integer/);
+    }
+  });
+
+  it('refuses an explicit page-N path that does not exist instead of cropping one side', () => {
+    const rev = revision(['output', 'outputPage2', 'scaled'], [{ id: 'cont', page: 2, bounds: BOUNDS }]);
+    const run = runToolCli('crop-region-cli.ts', [
+      '--revision',
+      rev,
+      '--region',
+      'cont',
+      '--reference',
+      join(rev, 'reference-scaled-page-2.png'),
+    ]);
+    expect(run.status).toBe(1);
+    expect(run.stderr).toMatch(/--reference .*reference-scaled-page-2\.png does not exist/);
+  });
+
+  it('reads the page in an explicit file name regardless of case', () => {
+    const rev = revision(ALL, [{ id: 'cont', page: 2, bounds: BOUNDS }]);
+    const upper = join(rev, 'SHOT-PAGE-2.png');
+    writeFileSync(upper, readFileSync(join(rev, 'output-page-2.png')));
+    const run = runToolCli('crop-region-cli.ts', ['--revision', rev, '--region', 'cont', '--output', upper]);
+    expect(run.status).toBe(0);
+    expect(firstPixel(JSON.parse(run.stdout).crops.output.path)).toEqual([...COLOUR.outputPage2]);
   });
 
   it('refuses a region whose page is not a positive integer instead of cropping page 1', () => {

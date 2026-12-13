@@ -211,9 +211,10 @@ const oneLsb = () =>
   paintedPng(40, 40, (x, y) => (x === 20 && y === 20 ? [254, 255, 255] : [255, 255, 255]));
 
 /**
- * A black bar with a one-pixel grey anti-aliased edge. `aaLeft` puts the grey
- * column on the bar's left instead of its right: the same bar, its
- * anti-aliased edge shifted, which is what a one-pixel text shift leaves.
+ * A black bar with a one-pixel grey anti-aliased edge. `aaLeft` moves the grey
+ * column from the bar's right side to its left while the black body stays:
+ * only anti-aliased pixels differ, which is what pixelmatch's detector drops
+ * unless anti-aliasing is counted.
  */
 const aaBar = (aaLeft: boolean) =>
   paintedPng(40, 40, (x, y) => {
@@ -236,7 +237,7 @@ describe('runRegionDiff in strict mode (threshold 0, anti-aliasing counted)', ()
     expect(strict.includeAA).toBe(true);
   });
 
-  it('counts a shifted anti-aliased edge only when anti-aliasing is counted', () => {
+  it('counts a moved anti-aliased edge only when anti-aliasing is counted', () => {
     const before = decodePng(aaBar(false));
     const after = decodePng(aaBar(true));
     // pixelmatch classifies both grey columns as anti-aliasing and drops
@@ -445,7 +446,7 @@ describe('region-diff CLI', () => {
     expect(strict.stderr).toMatch(/GATE FAILED: 1 region\(s\) outside --changed carry mismatched pixels: right \(1 px\)/);
   });
 
-  it('strict mode catches a shifted anti-aliased edge that --threshold 0 alone forgives', () => {
+  it('strict mode catches a moved anti-aliased edge that --threshold 0 alone forgives', () => {
     const dir = mkdtempSync(join(tmpdir(), 'region-diff-cli-'));
     dirs.push(dir);
     writeFileSync(join(dir, 'ref.png'), aaBar(false));
@@ -572,6 +573,9 @@ describe('region-diff CLI', () => {
     const dir = revision();
     writeFileSync(join(dir, 'region-diff-stats-page-3.json'), '{"stale":true}\n');
     writeFileSync(join(dir, 'region-diff-stats-notes.json'), '{"keep":true}\n');
+    // Names statsFileOf never writes are not this tool's to remove.
+    writeFileSync(join(dir, 'region-diff-stats-page-07.json'), '{"keep":true}\n');
+    writeFileSync(join(dir, 'region-diff-stats-page-1.json'), '{"keep":true}\n');
     const run = runToolCli('region-diff-cli.ts', [
       ...pageOneArgs(dir),
       '--page',
@@ -583,16 +587,20 @@ describe('region-diff CLI', () => {
     expect(existsSync(join(dir, 'region-diff-stats-page-3.json'))).toBe(false);
     expect(run.stdout).toMatch(/removed .*region-diff-stats-page-3\.json/);
     expect(existsSync(join(dir, 'region-diff-stats-notes.json'))).toBe(true);
+    expect(existsSync(join(dir, 'region-diff-stats-page-07.json'))).toBe(true);
+    expect(existsSync(join(dir, 'region-diff-stats-page-1.json'))).toBe(true);
     expect(existsSync(join(dir, 'region-diff-stats.json'))).toBe(true);
     expect(existsSync(join(dir, 'region-diff-stats-page-2.json'))).toBe(true);
   });
 
-  it('--page all --write removes a page-1 stats file when page 1 has no regions any more', () => {
+  it('--page all --write never removes page 1\'s region-diff-stats.json, even with no page-1 regions', () => {
+    // render-and-diff writes that file and evidence reads it; a run over a
+    // narrower region set must not delete the pipeline's own numbers.
     const dir = revision({ regions: [{ id: 'cont-right', page: 2, bounds: { x: 0.5, y: 0, w: 0.5, h: 1 } }] });
-    writeFileSync(join(dir, 'region-diff-stats.json'), '{"stale":true}\n');
+    writeFileSync(join(dir, 'region-diff-stats.json'), '{"pipeline":true}\n');
     const run = runToolCli('region-diff-cli.ts', [...pageOneArgs(dir), '--page', 'all', '--write', dir, '--json']);
     expect(run.status).toBe(0);
-    expect(existsSync(join(dir, 'region-diff-stats.json'))).toBe(false);
+    expect(readFileSync(join(dir, 'region-diff-stats.json'), 'utf8')).toBe('{"pipeline":true}\n');
     expect(JSON.parse(run.stdout).pages.map((p: { page: number }) => p.page)).toEqual([2]);
   });
 
