@@ -26,9 +26,79 @@ import {
   loadBundledGoogleFamilies,
   resolveFontRole,
 } from "../src/google-fonts.mjs";
+import { runCli } from "../src/cli.mjs";
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(TEST_DIR, "..", "..", "..");
 const CLI_PATH = path.resolve(TEST_DIR, "..", "src", "cli.mjs");
+const HAS_SCHEMA_VALIDATE = fs.existsSync(
+  path.join(REPO_ROOT, "tools", "schema-validate", "node_modules"),
+);
+
+function strictStructuralManifestValidator(doc) {
+  const allowedTop = new Set(["schemaVersion", "generatedAt", "revisionDir", "icons", "fonts"]);
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    return { valid: false, errors: "manifest must be an object" };
+  }
+  for (const key of allowedTop) {
+    if (!Object.hasOwn(doc, key)) {
+      return { valid: false, errors: `missing required property "${key}"` };
+    }
+  }
+  for (const key of Object.keys(doc)) {
+    if (!allowedTop.has(key)) {
+      return { valid: false, errors: `additional property "${key}" is not allowed` };
+    }
+  }
+  if (typeof doc.schemaVersion !== "string" || !/^\d+\.\d+\.\d+$/.test(doc.schemaVersion)) {
+    return { valid: false, errors: "schemaVersion must be semver" };
+  }
+  if (typeof doc.generatedAt !== "string" || Number.isNaN(Date.parse(doc.generatedAt))) {
+    return { valid: false, errors: "generatedAt must be ISO date-time" };
+  }
+  if (typeof doc.revisionDir !== "string" || doc.revisionDir.length === 0) {
+    return { valid: false, errors: "revisionDir must be a non-empty string" };
+  }
+  if (!doc.icons || typeof doc.icons !== "object" || Array.isArray(doc.icons)) {
+    return { valid: false, errors: "icons must be an object" };
+  }
+  if (!doc.fonts || typeof doc.fonts !== "object" || Array.isArray(doc.fonts)) {
+    return { valid: false, errors: "fonts must be an object" };
+  }
+  return { valid: true, errors: null };
+}
+
+async function runCliForFontTest(args, revisionDir) {
+  if (HAS_SCHEMA_VALIDATE) {
+    const run = spawnSync(process.execPath, [CLI_PATH, ...args], {
+      encoding: "utf8",
+      env: cleanFontEnv(),
+    });
+    assert.equal(run.status, 0, `CLI exited ${run.status}:\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`);
+    return;
+  }
+
+  // Bare CI (e.g. asset-resolver-cache job without tools/schema-validate/node_modules):
+  // verify the real CLI fails closed, then run full CLI behavior assertions in-process
+  // with a strict structural validator so zero test coverage is skipped.
+  const manifestPath = path.join(revisionDir, "assets-manifest.json");
+  const hadBefore = fs.existsSync(manifestPath);
+  const failClosed = spawnSync(process.execPath, [CLI_PATH, ...args], {
+    encoding: "utf8",
+    env: cleanFontEnv(),
+  });
+  assert.notEqual(failClosed.status, 0, "CLI must fail closed when schema-validate/node_modules is absent");
+  assert.match(failClosed.stderr, /npm run setup/);
+  if (!hadBefore) {
+    assert.equal(fs.existsSync(manifestPath), false, "fail-closed CLI must not write assets-manifest.json");
+  }
+
+  await runCli(args, {
+    env: cleanFontEnv(),
+    log: () => {},
+    validateManifest: strictStructuralManifestValidator,
+  });
+}
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -368,7 +438,7 @@ function cleanFontEnv() {
   return env;
 }
 
-test("asset-resolver CLI resolves 2.2+ bundled fonts using workspace resolved-version.json", () => {
+test("asset-resolver CLI resolves 2.2+ bundled fonts using workspace resolved-version.json", async () => {
   const root = makeTempDir("gc-cli-fonts-");
   try {
     const revisionDir = path.join(root, "projects", "demo", "revisions", "revision-001");
@@ -398,11 +468,7 @@ test("asset-resolver CLI resolves 2.2+ bundled fonts using workspace resolved-ve
       }),
     );
 
-    const run = spawnSync(process.execPath, [CLI_PATH, "--revision", revisionDir], {
-      encoding: "utf8",
-      env: cleanFontEnv(),
-    });
-    assert.equal(run.status, 0, `CLI exited ${run.status}:\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`);
+    await runCliForFontTest(["--revision", revisionDir], revisionDir);
 
     const manifest = JSON.parse(fs.readFileSync(path.join(revisionDir, "assets-manifest.json"), "utf8"));
     assert.equal(manifest.fonts.code.status, "ok");
@@ -422,7 +488,7 @@ test("asset-resolver CLI resolves 2.2+ bundled fonts using workspace resolved-ve
   }
 });
 
-test("asset-resolver CLI forwards --skill-pack and --version and rejects bare flags without values", () => {
+test("asset-resolver CLI forwards --skill-pack and --version and rejects bare flags without values", async () => {
   const root = makeTempDir("gc-cli-flags-");
   try {
     const revisionDir = path.join(root, "revision-001");
@@ -444,23 +510,13 @@ test("asset-resolver CLI forwards --skill-pack and --version and rejects bare fl
       }),
     );
 
-    const byPack = spawnSync(
-      process.execPath,
-      [CLI_PATH, "--revision", revisionDir, "--skill-pack", customPackDir],
-      { encoding: "utf8", env: cleanFontEnv() },
-    );
-    assert.equal(byPack.status, 0, byPack.stderr);
+    await runCliForFontTest(["--revision", revisionDir, "--skill-pack", customPackDir], revisionDir);
     const manifestByPack = JSON.parse(fs.readFileSync(path.join(revisionDir, "assets-manifest.json"), "utf8"));
     assert.equal(manifestByPack.fonts.sentinel.status, "ok");
     assert.equal(manifestByPack.fonts.sentinel.fontName, "CLI_SENTINEL_FONT");
     assert.match(manifestByPack.fonts.missing.notes, /GraphCompose 2\.9\.0 DefaultFonts/);
 
-    const byVersion = spawnSync(
-      process.execPath,
-      [CLI_PATH, "--revision", revisionDir, "--version", "2.2"],
-      { encoding: "utf8", env: cleanFontEnv() },
-    );
-    assert.equal(byVersion.status, 0, byVersion.stderr);
+    await runCliForFontTest(["--revision", revisionDir, "--version", "2.2"], revisionDir);
     const manifestByVersion = JSON.parse(fs.readFileSync(path.join(revisionDir, "assets-manifest.json"), "utf8"));
     assert.equal(manifestByVersion.fonts.sentinel.status, "manual_drop_required");
     assert.match(manifestByVersion.fonts.missing.notes, /GraphCompose 2\.2\.[0-9x]+ DefaultFonts/);
