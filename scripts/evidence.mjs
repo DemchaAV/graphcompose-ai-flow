@@ -272,7 +272,7 @@ function main() {
 
   const statsFor = (id) => (Array.isArray(stats?.regions) ? stats.regions.find((r) => r.id === id) ?? null : null);
   const pagination = {
-    expected: analysis?.page?.count ?? null,
+    expected: analysis?.page?.pageCount ?? null,
     actual: model?.totalPages ?? null,
   };
 
