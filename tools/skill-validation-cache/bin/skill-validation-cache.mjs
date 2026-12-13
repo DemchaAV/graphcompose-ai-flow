@@ -22,13 +22,19 @@
  *   delete --key <hex> [--cache <dir>]
  *     Deletes a cache entry by key.
  *
- * Default cache dir: tools/skill-validation-cache/.cache/ relative to
- * the repo root (resolved from this script's own directory).
+ * Default cache dir: outside the install tree, so a read-only or
+ * replaced plugin install never holds verdicts. `--cache <dir>` wins;
+ * otherwise GRAPHCOMPOSE_SKILL_CACHE_DIR, then
+ * $GRAPHCOMPOSE_CACHE_DIR/skill-validation, then
+ * $PLUGIN_DATA (or $CLAUDE_PLUGIN_DATA)/cache/skill-validation, then
+ * ~/.cache/graphcompose-flow/skill-validation (see resolveCacheDir).
+ *
+ * Exit codes: 0 ok (lookup: hit), 1 lookup miss, 2 usage error,
+ * 3 any other error (unreadable pack, invalid key, corrupt entry, I/O).
  */
 
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { computeCacheKey } from '../src/hash.mjs';
 import {
@@ -36,11 +42,13 @@ import {
   storeEntry,
   listEntries,
   deleteEntry,
+  resolveCacheDir,
 } from '../src/store.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const TOOL_ROOT = path.resolve(__dirname, '..');
-const DEFAULT_CACHE_DIR = path.join(TOOL_ROOT, '.cache');
+function cacheDirFrom(opts) {
+  if (opts.cache === undefined) return resolveCacheDir(process.env);
+  return path.resolve(requireOpt(opts, 'cache'));
+}
 
 function parseArgs(argv) {
   const out = { _: [], opts: {} };
@@ -63,8 +71,8 @@ function parseArgs(argv) {
 }
 
 function requireOpt(opts, name) {
-  if (!opts[name]) {
-    console.error(`error: --${name} is required`);
+  if (typeof opts[name] !== 'string' || opts[name] === '') {
+    console.error(`error: --${name} <value> is required`);
     process.exit(2);
   }
   return opts[name];
@@ -99,13 +107,18 @@ async function cmdLookup(opts) {
   const targetCoordinate = requireOpt(opts, 'target');
   const skills = parseSkillList(requireOpt(opts, 'skills'));
   const skillPackDir = path.resolve(requireOpt(opts, 'skill-pack'));
-  const cacheDir = path.resolve(opts.cache || DEFAULT_CACHE_DIR);
+  const cacheDir = cacheDirFrom(opts);
   const { key } = await computeCacheKey({
     targetCoordinate,
     coveredSkills: skills,
     skillPackDir,
   });
-  const entry = await lookupEntry(cacheDir, key);
+  let entry;
+  try {
+    entry = await lookupEntry(cacheDir, key);
+  } catch (err) {
+    throw new Error(`cache entry ${key} is unreadable (${err.message}); remove it with: delete --key ${key}`);
+  }
   if (entry == null) {
     process.stderr.write(`cache MISS: ${key}\n`);
     process.exit(1);
@@ -123,9 +136,10 @@ async function cmdStore(opts) {
     console.error('error: --verdict must be "pass" or "halt"');
     process.exit(2);
   }
-  const cacheDir = path.resolve(opts.cache || DEFAULT_CACHE_DIR);
-  const reportBody = opts.report
-    ? await fs.readFile(path.resolve(opts.report), 'utf8')
+  const cacheDir = cacheDirFrom(opts);
+  if (opts.reason !== undefined) requireOpt(opts, 'reason');
+  const reportBody = opts.report !== undefined
+    ? await fs.readFile(path.resolve(requireOpt(opts, 'report')), 'utf8')
     : await readStdin();
 
   const { key, breakdown } = await computeCacheKey({
@@ -149,7 +163,7 @@ async function cmdStore(opts) {
 }
 
 async function cmdList(opts) {
-  const cacheDir = path.resolve(opts.cache || DEFAULT_CACHE_DIR);
+  const cacheDir = cacheDirFrom(opts);
   const entries = await listEntries(cacheDir);
   for (const e of entries) {
     process.stdout.write(JSON.stringify(e) + '\n');
@@ -159,7 +173,7 @@ async function cmdList(opts) {
 
 async function cmdDelete(opts) {
   const key = requireOpt(opts, 'key');
-  const cacheDir = path.resolve(opts.cache || DEFAULT_CACHE_DIR);
+  const cacheDir = cacheDirFrom(opts);
   await deleteEntry(cacheDir, key);
   process.stderr.write(`cache DELETED: ${key}\n`);
 }
@@ -191,11 +205,7 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(err.stack || err.message);
+  console.error(`error: ${err?.message ?? err}`);
+  if (process.env.DEBUG) console.error(err?.stack);
   process.exit(3);
 });
-
-// On Windows, the rare race where the temp file lingers around if the
-// process is killed mid-write is acceptable — the next store call
-// uses a new pid suffix so the previous tmp does not collide.
-void path.sep;
