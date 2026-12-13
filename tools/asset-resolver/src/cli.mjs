@@ -346,9 +346,9 @@ async function inspectContainedFile(candidatePath, baseDir, label) {
   try {
     resolvedRealPath = await assertRealPathInsideDir(candidatePath, baseDir, label);
   } catch (err) {
-    // A dangling link, or a loop of links, points at nothing: missing, like
-    // any other absent file.
-    if (["ENOENT", "ENOTDIR", "ELOOP"].includes(err?.code)) return null;
+    // A dangling link, a loop of links, or a link to a name no file system
+    // allows points at nothing: missing, like any other absent file.
+    if (["ENOENT", "ENOTDIR", "ENAMETOOLONG", "ELOOP"].includes(err?.code)) return null;
     if (linkStat.isSymbolicLink()) {
       throw new Error(`${label} "${candidatePath}" is a symlink escaping "${path.resolve(baseDir)}"`, { cause: err });
     }

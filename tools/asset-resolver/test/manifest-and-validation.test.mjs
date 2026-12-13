@@ -1133,6 +1133,13 @@ test("images[] names: dotted tokens, stem collisions, and provenance that is not
     for (const name of ["brochure", "seal", "seal.png"]) {
       assert.equal(fs.existsSync(path.join(imagesDir, name)), false, `non-image bytes must not be staged as ${name}`);
     }
+    if (process.platform !== "win32") {
+      // A link whose target name is longer than the file system allows:
+      // lstat succeeds, realpath gives ENAMETOOLONG. Missing, not fatal.
+      fs.symlinkSync("x".repeat(300), path.join(revisionDir, "raw", "too-long.png"));
+      const tooLong = await resolveImages([{ id: "toolong", source: "raw/too-long.png" }], revisionDir, imagesDir, () => {});
+      assert.deepEqual(tooLong.map((r) => r.status), ["manual_drop_required"]);
+    }
     assert.ok(logs.some((m) => /image "folder": manual_drop_required - assets\/images\/folder\.png is not a regular file/.test(m)));
     assert.ok(logs.some((m) => /image "stamp": manual_drop_required - assets\/images\/Stamp\.JPG differs only in case; rename it to assets\/images\/stamp\.jpg/.test(m)));
   } finally {
