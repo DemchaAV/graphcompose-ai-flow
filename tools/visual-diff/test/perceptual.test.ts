@@ -241,25 +241,32 @@ describe('edge padding and UNMEASURED boundaries', () => {
     expect(rA4.color?.worstWindow?.y).toBe(1753 - 32);
   });
 
-  it('weighs a trailing-edge pixel no more than the same defect one row inside', () => {
-    // Row 1752 is the only row of 1753 past the 4-pixel stride; row 1751 sits
-    // in the last full stride block and in the edge-anchored block. A partial
-    // edge block averaged over its single real row would make the 1px rule on
-    // row 1752 read like a 4px band: ssim 0.9821 and max deltaE2000 24 against
-    // 0.9856 and 1.9 one row up.
-    const score = (row: number) => {
+  it('weighs a trailing-edge pixel like an interior one, and a shared pixel at most twice', () => {
+    // 1753 rows at downsample 4: row 1752 is the only row past the stride, the
+    // edge-anchored block covers 1749..1752 and shares 1749..1751 with the
+    // block before it. Measured without the blur, whose clamped edge is a
+    // separate, older effect. A partial edge block averaged over its single
+    // real row would score the 1px rule on row 1752 like a 4px band
+    // (worst window 0.008, max deltaE2000 100, against 0.1147 and 6.36).
+    const score = (row: number, blur = false) => {
       const ref = solidPage(1240, 1753, [255, 255, 255, 255]);
       const out = solidPage(1240, 1753, [255, 255, 255, 255]);
       paintRect(out, 0, row, 1240, 1, [0, 0, 0, 255]);
-      return perceptualSimilarity(ref, out);
+      return perceptualSimilarity(ref, out, { blur });
     };
+    const interior = score(1700);
     const trailing = score(1752);
-    const inside = score(1751);
-    expect(trailing.ssim as number).toBeGreaterThanOrEqual(inside.ssim as number);
-    expect(trailing.worstWindow?.ssim as number).toBeGreaterThanOrEqual(inside.worstWindow?.ssim as number);
-    expect(trailing.color?.maxDeltaE2000 as number).toBeLessThanOrEqual(inside.color?.maxDeltaE2000 as number);
-    // Both windows lie inside the page.
-    for (const r of [trailing, inside]) {
+    const shared = score(1751);
+    expect(trailing.ssim as number).toBeCloseTo(interior.ssim as number, 4);
+    expect(trailing.worstWindow?.ssim as number).toBeCloseTo(interior.worstWindow?.ssim as number, 4);
+    expect(trailing.color?.maxDeltaE2000 as number).toBeCloseTo(interior.color?.maxDeltaE2000 as number, 4);
+
+    const deficit = (r: ReturnType<typeof perceptualSimilarity>) => 1 - (r.ssim as number);
+    expect(deficit(shared)).toBeGreaterThanOrEqual(deficit(interior));
+    expect(deficit(shared)).toBeLessThanOrEqual(2 * deficit(interior));
+
+    // With the default blur too, every reported window lies inside the page.
+    for (const r of [score(1752, true), score(1751, true), trailing, shared]) {
       expect((r.worstWindow?.y as number) + (r.worstWindow?.size as number)).toBeLessThanOrEqual(1753);
       expect((r.color?.worstWindow?.y as number) + (r.color?.worstWindow?.size as number)).toBeLessThanOrEqual(1753);
     }

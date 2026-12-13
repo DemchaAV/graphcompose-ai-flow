@@ -352,8 +352,11 @@ function windowOrigins(extent: number, window: number): number[] {
  * Blocks sit on the stride, except the last one on a non-multiple extent: it
  * is anchored at the far edge (`extent - step`), overlapping the block before
  * it, so the trailing 1..(step - 1) pixels are measured inside a full
- * `step`-pixel block. A partial block averaged over only its real pixels would
- * give each of them up to `step` times the weight of an interior pixel — a 1px
+ * `step`-pixel block, each at the weight of an interior pixel. The pixels the
+ * two last blocks share are counted in both: at most twice per axis (four
+ * times in the corner), and the blur's clamped edge adds to that near the
+ * edge. A partial block averaged over only its real pixels would instead give
+ * a trailing pixel up to `step` times the weight of an interior one — a 1px
  * rule on the last row of an A4 page would read like a 4px band. An extent
  * shorter than one block keeps a single block over all of it.
  */
