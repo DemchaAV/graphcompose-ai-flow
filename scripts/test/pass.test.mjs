@@ -22,15 +22,22 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."
 const CLI = path.join(repoRoot, "scripts", "pass.mjs");
 const { PNG } = createRequire(path.join(repoRoot, "tools", "visual-diff", "package.json"))("pngjs");
 
-function tempDir(label) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `gcpass-${label}-`));
-  process.on("exit", () => {
+// One exit listener for every workspace, not one each: past ten, node warns
+// about a listener leak on every run of this file.
+const tempDirs = [];
+process.on("exit", () => {
+  for (const dir of tempDirs) {
     try {
       fs.rmSync(dir, { recursive: true, force: true });
     } catch {
       /* best effort */
     }
-  });
+  }
+});
+
+function tempDir(label) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `gcpass-${label}-`));
+  tempDirs.push(dir);
   return dir;
 }
 
@@ -192,12 +199,36 @@ test("with a review in place, --skip-render re-measures and reports the loop's b
 
 // ------------------------------------------------- the budget is a hard limit
 
+/** A MAJOR mismatch per id: the blocking count an extension is granted on. */
+const majors = (ids) => ({
+  schemaVersion: 1,
+  verdict: "REVISE",
+  largestMismatch: ids[0],
+  mismatches: ids.map((id) => ({ id, severity: "MAJOR", reason: "r", action: `fix ${id}` })),
+});
+
 /**
  * Fill a project with `n` reviewed autonomous revisions, so iterate-status sees
  * a real chain rather than a single draft.
+ *
+ * `reviewOf(i)` writes revision i's review (1-based; revision-001 included).
+ * The default names a different mismatch on every pass, so the chain reaches
+ * the iteration bound and not the same-cause bound on the way there.
+ * `percentOf(i)` is revision i's measured page difference; a constant one is a
+ * page that never moved, which refuses an extension whatever the ledger says.
  */
-function withIterations(label, n) {
+function withIterations(
+  label,
+  n,
+  { reviewOf = (i) => majors([`mismatch-${i}`]), revisionOf = () => ({}), percentOf = () => 5.5 } = {},
+) {
   const s = scenario({ reviewed: true, label });
+  writeJson(path.join(s.revision, "visual-review.json"), reviewOf(1));
+  writeJson(path.join(s.revision, "visual-diff-stats.json"), {
+    mismatchPx: 1200,
+    percent: percentOf(1),
+    reference: path.join(s.revision, "reference-scaled.png"),
+  });
   let parent = "revision-001";
   for (let i = 2; i <= n; i += 1) {
     const id = `revision-${String(i).padStart(3, "0")}`;
@@ -212,6 +243,7 @@ function withIterations(label, n) {
       createdAt: "2026-08-25T00:00:00.000Z",
       artifacts: { userRequest: "user-request.md" },
       schemaVersion: 1,
+      ...revisionOf(i),
     });
     fs.writeFileSync(path.join(dir, "user-request.md"), "# User request\n\nautonomous pass\n");
     fs.writeFileSync(path.join(dir, "GeneratedCvTemplate.java"), `class GeneratedCvTemplate { /* ${i} */ }\n`);
@@ -220,15 +252,11 @@ function withIterations(label, n) {
     writePng(path.join(dir, "reference-scaled.png"), 124, 175, 200);
     writeJson(path.join(dir, "visual-diff-stats.json"), {
       mismatchPx: 1200,
-      percent: 5.5,
+      percent: percentOf(i),
       reference: path.join(dir, "reference-scaled.png"),
     });
-    writeJson(path.join(dir, "visual-review.json"), {
-      schemaVersion: 1,
-      verdict: "REVISE",
-      largestMismatch: "header-height",
-      mismatches: [{ id: "header-height", severity: "MAJOR", reason: "r", action: "reduce the header padding" }],
-    });
+    const review = reviewOf(i);
+    if (review) writeJson(path.join(dir, "visual-review.json"), review);
     parent = id;
   }
   const projectFile = path.join(s.project, "template-project.json");
@@ -284,4 +312,137 @@ test("a human-directed pass is not bound by the autonomous budget", () => {
 
   assert.equal(status, 0, output);
   assert.equal(countRevisions(s.project), before + 1, "the human-directed exemption was lost");
+});
+
+// ------------------------------------- one decision: may another pass open?
+
+test("a converging loop at the ceiling opens the pass its extension granted", () => {
+  // Eight autonomous passes, each closing one blocking mismatch: iterate-status
+  // grants an extension at 8/8, so the ninth pass is the one the loop earned.
+  // remaining.iterations reads 0 at that point — the extension is reported
+  // beside it, not added to it — and gating on that count alone refused the
+  // pass the verdict had just granted.
+  const s = withIterations("granted", 8, {
+    reviewOf: (i) => majors(Array.from({ length: 10 - i }, (_, k) => `blocker-${i}-${k + 1}`)),
+    percentOf: (i) => 10 - i,
+  });
+  const budget = JSON.parse(
+    spawnSync(process.execPath, [path.join(repoRoot, "scripts", "iterate-status.mjs"), "demo", "--root", s.root, "--json"], {
+      encoding: "utf8",
+    }).stdout,
+  );
+  assert.ok(budget.grantedExtension, `the fixture did not earn an extension: ${budget.reasons.join(" | ")}`);
+  assert.equal(budget.remaining.iterations, 0, "the fixture is not at the ceiling");
+
+  const before = countRevisions(s.project);
+  const { status, output } = runPass(s.root, ["--open", "close the next blocker"]);
+  assert.equal(status, 0, output);
+  assert.equal(countRevisions(s.project), before + 1, "the granted pass was not opened");
+});
+
+test("a loop whose extensions are spent is refused at the ceiling, and creates nothing", () => {
+  // Still closing one blocker per pass, but past every grant: converging is not
+  // a way to iterate forever.
+  const { maxIterations, maxIterationGrants } = JSON.parse(
+    fs.readFileSync(path.join(repoRoot, "config", "pipeline.json"), "utf8"),
+  ).limits;
+  const total = maxIterations + maxIterationGrants;
+  const s = withIterations("grants-spent", total, {
+    reviewOf: (i) => majors(Array.from({ length: total + 2 - i }, (_, k) => `blocker-${i}-${k + 1}`)),
+    percentOf: (i) => total + 2 - i,
+  });
+  const budget = JSON.parse(
+    spawnSync(process.execPath, [path.join(repoRoot, "scripts", "iterate-status.mjs"), "demo", "--root", s.root, "--json"], {
+      encoding: "utf8",
+    }).stdout,
+  );
+  assert.equal(budget.remaining.iterationGrants, 0, "the fixture has grants left");
+  assert.match(budget.reasons.join("\n"), /extensions are spent/, "the fixture stopped for another reason");
+  const before = countRevisions(s.project);
+  const { status, output } = runPass(s.root, ["--open", "one more"]);
+
+  assert.equal(status, 4, output);
+  assert.match(output, /CONVERGENCE_LIMIT_REACHED/);
+  assert.match(output, /iteration budget/);
+  assert.equal(countRevisions(s.project), before, "a revision was created for a refused pass");
+});
+
+test("a loop stopped by the same-cause bound is refused even with iterations left", () => {
+  // Three passes on one cause: iterate-status says CONVERGENCE_LIMIT_REACHED
+  // with five iterations still unspent. The verdict is the decision; the count
+  // is only one of the bounds that can reach it.
+  const s = withIterations("same-cause", 3, { reviewOf: () => majors(["header-height"]) });
+  const before = countRevisions(s.project);
+  const { status, output } = runPass(s.root, ["--open", "try the header again"]);
+
+  assert.equal(status, 4, output);
+  assert.match(output, /CONVERGENCE_LIMIT_REACHED/);
+  assert.match(output, /header-height/, "the refusal does not name the cause that stopped the loop");
+  assert.match(output, /No revision opened, nothing rendered/);
+  assert.equal(countRevisions(s.project), before, "a revision was created for a refused pass");
+});
+
+test("a BLOCKED loop is refused with its own exit code, and creates nothing", () => {
+  // Three compile failures in a row: no usable document on this path. Opening
+  // another autonomous pass is the circling BLOCKED exists to stop.
+  const failure = { stage: "compile", summary: "javac exit 1", category: "BUILD_FAILED" };
+  const s = withIterations("blocked", 4, {
+    reviewOf: (i) => (i === 1 ? majors(["header-height"]) : null),
+    revisionOf: () => ({ status: "FAILED", failure }),
+  });
+  const before = countRevisions(s.project);
+  const { status, output } = runPass(s.root, ["--open", "try to compile again"]);
+
+  assert.equal(status, 3, output);
+  assert.match(output, /BLOCKED/);
+  assert.match(output, /BUILD_FAILED/);
+  assert.match(output, /No revision opened, nothing rendered/);
+  assert.match(output, /--report/, "the refusal does not say how a user-asked change proceeds");
+  assert.equal(countRevisions(s.project), before, "a revision was created for a refused pass");
+});
+
+test("a BLOCKED loop still takes a pass the user asked for", () => {
+  const failure = { stage: "compile", summary: "javac exit 1", category: "BUILD_FAILED" };
+  const s = withIterations("blocked-human", 4, {
+    reviewOf: (i) => (i === 1 ? majors(["header-height"]) : null),
+    revisionOf: () => ({ status: "FAILED", failure }),
+  });
+  const before = countRevisions(s.project);
+  const { status, output } = runPass(s.root, ["--open", "fix the build", "--report", "it does not compile"]);
+
+  assert.equal(status, 0, output);
+  assert.equal(countRevisions(s.project), before + 1, "the human-directed exemption was lost");
+});
+
+test("a budget that cannot be read opens nothing, and shows why", () => {
+  // iterate-status cannot answer for a revision that is not there; the pass is
+  // refused on that, rather than opened on a bound nobody checked.
+  const s = withIterations("no-status", 2);
+  const before = countRevisions(s.project);
+  const { status, output } = runPass(s.root, ["--open", "branch from nowhere", "--revision", "revision-099"]);
+
+  assert.equal(status, 1, output);
+  assert.match(output, /revision revision-099 not found/, "the refusal does not lead with what iterate-status said");
+  assert.match(output, /could not answer for revision-099/);
+  assert.match(output, /no revision was opened/);
+  assert.equal(countRevisions(s.project), before, "a revision was created for a refused pass");
+});
+
+test("a pass from an approved revision starts a new loop, whatever the old one ended on", () => {
+  // The loop that ended in the approval stopped on the same-cause bound — a
+  // verdict the user may approve over. Revising the approved template is a new
+  // loop with its own budget, and it is not refused for the old one's spending.
+  const s = withIterations("approved", 3, { reviewOf: () => majors(["header-height"]) });
+  const projectFile = path.join(s.project, "template-project.json");
+  const doc = JSON.parse(fs.readFileSync(projectFile, "utf8"));
+  doc.currentDraftRevisionId = null;
+  doc.currentApprovedRevisionId = s.latest;
+  writeJson(projectFile, doc);
+  const revisionFile = path.join(s.project, "revisions", s.latest, "revision.json");
+  writeJson(revisionFile, { ...JSON.parse(fs.readFileSync(revisionFile, "utf8")), status: "APPROVED" });
+
+  const before = countRevisions(s.project);
+  const { status, output } = runPass(s.root, ["--open", "make the header navy"]);
+  assert.equal(status, 0, output);
+  assert.equal(countRevisions(s.project), before + 1, "a revise request on an approved template was refused");
 });
