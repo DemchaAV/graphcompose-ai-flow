@@ -6,6 +6,10 @@
  * `fixtures/`.
  */
 
+import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
 import { PNG } from 'pngjs';
 
 export interface SynthOptions {
@@ -71,4 +75,46 @@ export function flippedPng(
     }
   }
   return PNG.sync.write(png);
+}
+
+/**
+ * Create a PNG buffer whose every pixel is `paint(x, y)` (opaque RGB).
+ */
+export function paintedPng(
+  width: number,
+  height: number,
+  paint: (x: number, y: number) => [number, number, number],
+): Buffer {
+  const png = new PNG({ width, height });
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const idx = (y * width + x) * 4;
+      const [r, g, b] = paint(x, y);
+      png.data[idx] = r;
+      png.data[idx + 1] = g;
+      png.data[idx + 2] = b;
+      png.data[idx + 3] = 255;
+    }
+  }
+  return PNG.sync.write(png);
+}
+
+const TOOL_ROOT = fileURLToPath(new URL('..', import.meta.url));
+
+/**
+ * Run one of this package's CLIs from its TypeScript source, the way a caller
+ * runs the bin: a separate process, real argv, real exit code. Through tsx,
+ * so the test exercises src/ and does not depend on a fresh dist/.
+ */
+export function runToolCli(
+  entry: 'region-diff-cli.ts' | 'crop-region-cli.ts',
+  args: string[],
+): { status: number | null; stdout: string; stderr: string } {
+  const result = spawnSync(
+    process.execPath,
+    ['--import', 'tsx', join(TOOL_ROOT, 'src', entry), ...args],
+    { cwd: TOOL_ROOT, encoding: 'utf8' },
+  );
+  if (result.error) throw result.error;
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
