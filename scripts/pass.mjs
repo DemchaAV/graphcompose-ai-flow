@@ -32,7 +32,11 @@
  * It decides nothing render-and-diff and iterate-status do not already decide;
  * it removes the taxi rides between them and the JSON in between. The exit
  * code of a render pass is render-and-diff's (0 ready, 2 revise, 3 blocked,
- * 4 budget spent, 1 a step failed); --open exits 0 when the revision opened.
+ * 4 budget spent, 1 a step failed); --open exits 0 when the revision opened,
+ * and refuses an autonomous pass with the same codes iterate-status gives the
+ * reason: 3 when the loop is BLOCKED, 4 when it has reached
+ * CONVERGENCE_LIMIT_REACHED or spent its budget (1 when the budget could not
+ * be read). Nothing is created on a refusal.
  */
 
 import fs from "node:fs";
@@ -46,6 +50,7 @@ import {
   resolveWorkspace,
 } from "./lib/workspace.mjs";
 import { describeAttempts, readAttempts } from "./lib/attempts.mjs";
+import { canOpenNextPass } from "./lib/iteration-status.mjs";
 import { renderPageFile, scaledPageFile } from "./lib/page-pairs.mjs";
 
 const repoRoot = installRoot();
@@ -63,7 +68,8 @@ function usage(code = 0) {
       "  --skip-render      measure the existing render only\n" +
       "  --debug            also render the debug PDF with guide lines (current-debug.pdf); off by default\n" +
       "  --root <workspace> --json\n\n" +
-      "exit (render): 0 ready | 2 revise | 3 blocked | 4 budget spent | 1 a step failed;  --open: 0 opened\n",
+      "exit (render): 0 ready | 2 revise | 3 blocked | 4 budget spent | 1 a step failed\n" +
+      "exit (--open): 0 opened | 3 blocked | 4 budget spent or loop bound reached | 1 budget unreadable\n",
   );
   process.exit(code);
 }
@@ -154,31 +160,49 @@ if (args.open) {
   //
   // `--report` carries the user's own words, so it is a human-directed pass and
   // keeps its exemption: a person asking for a change is not the runaway this
-  // guards against. Grants are honoured too, because the verdict below already
-  // accounts for them rather than this re-deriving the arithmetic.
+  // guards against.
+  //
+  // What may open is decided by `canOpenNextPass` in lib/iteration-status.mjs,
+  // not re-derived here. Gating on `remaining.iterations` alone got
+  // it wrong both ways: that count never includes an extension, so the pass a
+  // converging loop had just been granted at the ceiling was refused; and it
+  // ignored the verdict, so a BLOCKED loop, or one the same-cause bound had
+  // stopped with iterations to spare, opened another pass anyway. The count
+  // still binds when the verdict reads READY: a real run ended at 10 agent
+  // passes against a limit of 8 with verdict READY and failureCategory null.
+  /** The extension this pass opens on, when it opens on one. */
+  let extension = null;
   if (parentId && !args.report) {
-    const budget = iterateStatus(parentId);
-    // `remaining.iterations` and not the verdict: once the newest revision has a
-    // review the verdict can read READY while the budget is long gone, which is
-    // precisely the state the over-running run ended in — 10 agent passes
-    // against a limit of 8, verdict READY, failureCategory null. The count is
-    // the fact; the verdict is a judgement about the newest render.
-    //
-    // It is also already the right number: iteration-status derives it from
-    // `agentIterations`, so human-directed passes never consume it and a
-    // granted extension has already been added.
-    const left = budget?.remaining?.iterations;
-    if (Number.isFinite(left) && left <= 0) {
-      const line = `${budget.agentIterations ?? budget.iterations}/${budget.limits?.maxIterations ?? "?"}`;
+    const asked = run(["scripts", "iterate-status.mjs"], [args.project, "--root", workspace.root, "--json", "--revision", parentId]);
+    const decision = canOpenNextPass(asked.parsed);
+    if (decision.refusal === "NO_STATUS") {
+      // A bound that cannot be read has not been checked. What iterate-status
+      // said leads — most often a --revision that does not exist.
       process.stderr.write(
-        `[pass] CONVERGENCE_LIMIT_REACHED — ${args.project} has spent its iteration budget (${line}).\n` +
-          "       No revision opened, nothing rendered.\n\n" +
-          "       This is the end of the autonomous loop, not a failure of it. Report the\n" +
-          "       current state to the user and wait; do not approve on their behalf.\n\n" +
-          `       A change the user asks for is not bound by this: re-run with --report "<their words>".\n` +
-          `       node scripts/iterate-status.mjs ${args.project} explains the budget in full.\n`,
+        `${asked.output.trim() || `[iterate-status] no answer for ${parentId}`}\n` +
+          `[pass] iterate-status could not answer for ${parentId}, so the loop budget of ${args.project} ` +
+          "is unchecked and no revision was opened.\n",
       );
-      process.exit(4);
+      process.exit(1);
+    }
+    if (!decision.open) {
+      const blocked = decision.refusal === "BLOCKED";
+      process.stderr.write(
+        `[pass] ${decision.refusal} — ${args.project}: ${decision.why}.\n` +
+          "       No revision opened, nothing rendered.\n\n" +
+          (blocked
+            ? "       No usable document comes out of another autonomous pass on this path. Report\n" +
+              "       the failure category and what was tried to the user, and wait.\n\n"
+            : "       This is the end of the autonomous loop, not a failure of it. Report the\n" +
+              "       current state to the user and wait; do not approve on their behalf.\n\n") +
+          `       A change the user asks for is not bound by this: re-run with --report "<their words>".\n` +
+          `       node scripts/iterate-status.mjs ${args.project}${args.revision ? ` --revision ${parentId}` : ""} explains the budget in full.\n`,
+      );
+      process.exit(blocked ? 3 : 4);
+    }
+    if (decision.extension) {
+      const g = asked.parsed.grantedExtension;
+      extension = { used: g.used ?? null, of: g.of ?? null };
     }
   }
 
@@ -217,6 +241,7 @@ if (args.open) {
     evidence,
     tried: status?.attempts ?? [],
     budget: status ? budgetOf(status) : null,
+    extension,
     limitations: status?.limitations ?? null,
     sources,
     next: `edit the one owning property in ${sources.length ? sources.join(", ") : "the template"}, then: node scripts/pass.mjs --project ${args.project}`,
@@ -237,6 +262,12 @@ if (args.open) {
     printEvidence(evidence);
     printTried(status);
     if (status) console.log(`  budget    ${budgetLine(status)}`);
+    if (extension) {
+      console.log(
+        `  extension ${extension.used} of ${extension.of} — past the iteration limit; this pass must close ` +
+          "another blocking mismatch, or the loop stops",
+      );
+    }
     printLimitations(status);
     console.log(`\n  next: ${report.next}\n`);
   }

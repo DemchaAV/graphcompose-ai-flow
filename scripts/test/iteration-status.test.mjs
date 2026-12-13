@@ -21,6 +21,7 @@ import { fileURLToPath } from "node:url";
 import { loadPipelineConfig } from "../lib/pipeline-config.mjs";
 import { ready, schemaValidator } from "../lib/schema-validator.mjs";
 import {
+  canOpenNextPass,
   computeIterationStatus,
   focusAimedAt,
   IterationStatusError,
@@ -1977,4 +1978,160 @@ test("an attempt records what it was aiming at: this revision's focus, else the 
   // first revision has no parent and no review.
   const bare = write("revision-004", { "revision.json": { id: "revision-004", parentRevisionId: null } });
   assert.deepEqual(focusAimedAt(bare), { id: null, source: null });
+});
+
+// ------------------------------------------------- canOpenNextPass(budget)
+
+const blockers = (n, tag) => ({
+  verdict: "REVISE",
+  review: {
+    mismatches: Array.from({ length: n }, (_, i) => ({
+      id: `open-${tag}-${i + 1}`,
+      severity: "MAJOR",
+      reason: "differs",
+      action: "fix it",
+    })),
+    largestMismatch: `open-${tag}-1`,
+  },
+});
+
+test("THE GRANT: a loop granted an extension at the ceiling may open the pass it was granted", () => {
+  // Every pass closes one blocker. At 8/8 the status grants an extension and
+  // still reports remaining.iterations 0 — the decision has to read both.
+  const passes = Array.from({ length: config.limits.maxIterations }, (_, i) =>
+    blockers(config.limits.maxIterations + 1 - i, i),
+  );
+  const status = statusOf(projectWith(passes, "open-granted"));
+  assert.ok(status.grantedExtension, status.reasons.join(" | "));
+  assert.equal(status.remaining.iterations, 0);
+
+  assert.deepEqual(canOpenNextPass(status), { open: true, refusal: null, extension: true, why: null });
+});
+
+test("a loop inside its budget opens on the budget, not on an extension", () => {
+  const status = statusOf(projectWith([blockers(2, "a"), blockers(2, "b")], "open-inside"));
+  assert.ok(status.remaining.iterations > 0);
+  assert.deepEqual(canOpenNextPass(status), { open: true, refusal: null, extension: false, why: null });
+});
+
+test("a loop at the ceiling that closed nothing is refused, naming the budget", () => {
+  const passes = Array.from({ length: config.limits.maxIterations }, (_, i) => blockers(2, i));
+  const decision = canOpenNextPass(statusOf(projectWith(passes, "open-stalled")));
+  assert.equal(decision.open, false);
+  assert.equal(decision.refusal, "CONVERGENCE_LIMIT_REACHED");
+  assert.match(decision.why, new RegExp(`iteration budget \\(${config.limits.maxIterations}/${config.limits.maxIterations}\\)`));
+});
+
+test("a loop whose extensions are all spent is refused, and says so", () => {
+  const total = config.limits.maxIterations + config.limits.maxIterationGrants + 1;
+  const passes = Array.from({ length: total }, (_, i) => blockers(total - i + 1, i));
+  const decision = canOpenNextPass(statusOf(projectWith(passes, "open-grants-spent")));
+  assert.equal(decision.refusal, "CONVERGENCE_LIMIT_REACHED");
+  assert.match(decision.why, new RegExp(`all ${config.limits.maxIterationGrants} extensions spent`));
+});
+
+test("the same-cause bound refuses with iterations still left, and names the cause", () => {
+  const status = statusOf(projectWith([
+    { verdict: "REVISE", mismatch: "header-height" },
+    { verdict: "REVISE", mismatch: "header-height" },
+    { verdict: "REVISE", mismatch: "header-height" },
+  ], "open-same-cause"));
+  assert.ok(status.remaining.iterations > 0, "the fixture is out of iterations, which proves nothing");
+
+  const decision = canOpenNextPass(status);
+  assert.equal(decision.open, false);
+  assert.equal(decision.refusal, "CONVERGENCE_LIMIT_REACHED");
+  assert.match(decision.why, /"header-height" has survived 3\/3/);
+});
+
+test("a BLOCKED loop is refused as BLOCKED, with its failure category", () => {
+  const failure = { stage: "compile", summary: "javac exit 1", category: "BUILD_FAILED" };
+  const status = statusOf(projectWith([
+    { verdict: "REVISE", mismatch: "header-height" },
+    { status: "FAILED", failure },
+    { status: "FAILED", failure },
+    { status: "FAILED", failure },
+  ], "open-blocked"));
+  assert.ok(status.remaining.iterations > 0, "the fixture is out of iterations, which proves nothing");
+
+  const decision = canOpenNextPass(status);
+  assert.equal(decision.open, false);
+  assert.equal(decision.refusal, "BLOCKED");
+  assert.match(decision.why, /BUILD_FAILED/);
+});
+
+test("READY does not reopen a spent budget: the count binds when the verdict skips the bounds", () => {
+  // The shape of the run that ended at 10/8 with verdict READY.
+  const passes = Array.from({ length: config.limits.maxIterations + 1 }, (_, i) => ({
+    verdict: "REVISE",
+    mismatch: `ready-${i + 1}`,
+  }));
+  passes.push({ verdict: "READY_FOR_APPROVAL" });
+  const status = statusOf(projectWith(passes, "open-ready-over"));
+  assert.equal(status.verdict, "READY_FOR_APPROVAL", status.reasons.join(" | "));
+  assert.equal(status.remaining.iterations, 0);
+
+  const decision = canOpenNextPass(status);
+  assert.equal(decision.refusal, "CONVERGENCE_LIMIT_REACHED");
+  assert.match(decision.why, /iteration budget/);
+});
+
+test("an extension with no grant left does not open, whatever else the status says", () => {
+  // Not a state computeIterationStatus produces today; the rule is written
+  // against the two fields, so it is pinned against them.
+  const budget = {
+    verdict: "REVISE",
+    agentIterations: 11,
+    limits: { maxIterations: 8, maxIterationGrants: 3, maxSameMismatchAttempts: 3 },
+    grantedExtension: { used: 4, of: 3 },
+    remaining: { iterations: 0, iterationGrants: 0, sameMismatch: 3 },
+  };
+  assert.equal(canOpenNextPass(budget).open, false);
+  assert.equal(canOpenNextPass({ ...budget, grantedExtension: null, remaining: { ...budget.remaining, iterationGrants: 2 } }).open, false,
+    "remaining grants alone are not an extension: the loop has to earn one");
+});
+
+test("the same-cause refusal names the counted cause, not a synthetic focus", () => {
+  // An unmeasured or edited-after-review latest revision puts a synthetic id
+  // in largestMismatch; the cause the bound counted is the review's mismatch.
+  const budget = {
+    verdict: "CONVERGENCE_LIMIT_REACHED",
+    failureCategory: "VISUAL_MISMATCH",
+    revision: "revision-003",
+    largestMismatch: "unmeasured-render",
+    rootCause: null,
+    sameMismatchAttempts: 3,
+    agentIterations: 3,
+    limits: { maxIterations: 8, maxIterationGrants: 3, maxSameMismatchAttempts: 3 },
+    remaining: { iterations: 5, iterationGrants: 3, sameMismatch: 0 },
+    chain: [{ id: "revision-003", status: "DRAFT", mismatch: "header-height" }],
+  };
+  const decision = canOpenNextPass(budget);
+  assert.equal(decision.refusal, "CONVERGENCE_LIMIT_REACHED");
+  assert.match(decision.why, /"header-height" has survived 3\/3/);
+  assert.doesNotMatch(decision.why, /unmeasured-render/);
+  assert.match(canOpenNextPass({ ...budget, largestMismatch: "edited-after-review" }).why, /"header-height"/);
+});
+
+test("a status that cannot be read refuses rather than letting the pass through", () => {
+  for (const budget of [null, undefined, "REVISE", {}, { verdict: "REVISE" }, { verdict: "REVISE", remaining: { iterations: "3" } }]) {
+    const decision = canOpenNextPass(budget);
+    assert.equal(decision.open, false, JSON.stringify(budget));
+    assert.equal(decision.refusal, "NO_STATUS", JSON.stringify(budget));
+  }
+});
+
+test("an APPROVED revision opens a new loop, even when the loop it ended was out of budget", () => {
+  // The approval ended a loop that ran out on its same-cause bound and its
+  // iterations; the next pass from it is charged to a new loop.
+  const passes = Array.from({ length: config.limits.maxIterations }, () => ({ verdict: "REVISE", mismatch: "header-height" }));
+  passes[passes.length - 1] = { ...passes[passes.length - 1], status: "APPROVED" };
+  const status = statusOf(projectWith(passes, "open-approved"));
+  assert.equal(status.verdict, "CONVERGENCE_LIMIT_REACHED", status.reasons.join(" | "));
+  assert.equal(status.remaining.iterations, 0);
+
+  assert.deepEqual(canOpenNextPass(status), { open: true, refusal: null, extension: false, why: null });
+  // Only the revision the status is about: an APPROVED entry elsewhere is not it.
+  const notTarget = { ...status, chain: [...status.chain.slice(0, -1), { ...status.chain.at(-1), id: "revision-999" }] };
+  assert.equal(canOpenNextPass(notTarget).open, false);
 });
