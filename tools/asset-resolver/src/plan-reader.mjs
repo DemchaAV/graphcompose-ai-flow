@@ -324,7 +324,62 @@ export async function readAssetRequest(filePath) {
     }
   }
 
+  // Validates every entry and derives every destination name up front, so a
+  // bad or colliding image fails the run before any icon is fetched.
+  planImageEntries(images);
+
+  return { icons, fonts, images };
+}
+
+/**
+ * Image extensions accepted for a dropped file when an `images[]` entry names
+ * no extension of its own.
+ */
+export const IMAGE_EXTENSIONS = Object.freeze(["png", "jpg", "jpeg", "svg", "webp"]);
+
+const SAFE_FORMAT_EXT_RE = /^[a-zA-Z0-9]{1,10}$/;
+
+function isSafeRelativeAssetPath(value) {
+  try {
+    validateRelativeAssetPath(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function safeExtension(relPath) {
+  const ext = path.posix.extname(relPath).slice(1);
+  return ext && SAFE_FORMAT_EXT_RE.test(ext) ? ext : null;
+}
+
+function isSafeToken(value) {
+  try {
+    validateSafeToken(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validate `images[]` and decide where each entry lands under
+ * `<revision>/assets/images/`.
+ *
+ * `file` and `path` are locations and are held to
+ * {@link validateRelativeAssetPath}; a bad one fails the request. `source` is
+ * provenance in the request contract ("user-supplied", a URL, "reference crop:
+ * top-right") and is only used as a place to copy from when it is itself a safe
+ * relative path; otherwise it is ignored and never read.
+ *
+ * @param {unknown[]} images
+ * @returns {Array<{ entry: Record<string, unknown>, index: number, displayId: string,
+ *                   fileName: string, hasExtension: boolean, candidates: string[] }>}
+ */
+export function planImageEntries(images) {
   const seenImageIds = new Set();
+  const seenDestFiles = new Set();
+  const plans = [];
   for (let index = 0; index < images.length; index += 1) {
     const image = images[index];
     if (!image || typeof image !== "object" || Array.isArray(image)) {
@@ -349,8 +404,9 @@ export async function readAssetRequest(filePath) {
       seenImageIds.add(foldedId);
     }
 
+    const displayId = identifier ?? `image-${index + 1}`;
     const imageLabel = identifier !== null ? `image "${identifier}"` : `image #${index}`;
-    for (const pathField of ["file", "source", "path"]) {
+    for (const pathField of ["file", "path"]) {
       if (image[pathField] !== undefined && image[pathField] !== null) {
         validateRelativeAssetPath(image[pathField], `${imageLabel} "${pathField}"`);
       }
@@ -358,7 +414,50 @@ export async function readAssetRequest(filePath) {
     if (typeof image.file === "string") {
       validateSafeToken(path.posix.basename(image.file), `${imageLabel} filename`);
     }
-  }
+    const source = typeof image.source === "string" && isSafeRelativeAssetPath(image.source)
+      ? image.source
+      : null;
 
-  return { icons, fonts, images };
+    const candidates = [];
+    for (const value of [source, image.path, image.file]) {
+      if (typeof value === "string" && !candidates.includes(value)) {
+        candidates.push(value);
+      }
+    }
+
+    let fileName;
+    if (typeof image.file === "string") {
+      fileName = path.posix.basename(image.file);
+    } else if (identifier !== null) {
+      const ext = path.posix.extname(identifier)
+        ? null
+        : (safeExtension(image.path ?? "") ?? (source ? safeExtension(source) : null)
+          ?? (typeof image.format === "string" && SAFE_FORMAT_EXT_RE.test(image.format.trim())
+            ? image.format.trim().toLowerCase()
+            : null));
+      fileName = validateSafeToken(ext ? `${identifier}.${ext}` : identifier, `${imageLabel} filename`);
+    } else if (typeof image.path === "string") {
+      fileName = validateSafeToken(path.posix.basename(image.path), `${imageLabel} filename`);
+    } else if (source && isSafeToken(path.posix.basename(source))) {
+      fileName = path.posix.basename(source);
+    } else {
+      fileName = `image-${index + 1}`;
+    }
+
+    const foldedDest = fileName.toLowerCase();
+    if (seenDestFiles.has(foldedDest)) {
+      throw new Error(`duplicate image destination filename "${fileName}" (entry "${displayId}")`);
+    }
+    seenDestFiles.add(foldedDest);
+
+    plans.push({
+      entry: image,
+      index,
+      displayId,
+      fileName,
+      hasExtension: safeExtension(fileName) !== null,
+      candidates,
+    });
+  }
+  return plans;
 }

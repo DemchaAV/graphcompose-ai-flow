@@ -45,7 +45,7 @@ independently; nothing here removes the dependency.
 <revision>/assets/icons/*.png     ← only where GraphCompose cannot draw the SVG
 <revision>/assets/fonts/*.ttf     ← written by asset-resolver (when downloads land)
 <revision>/assets/images/*        ← staged or verified when asset-request.json declares images[]
-<revision>/assets-manifest.json   ← written atomically & AJV-validated by asset-resolver, read by Template Coder
+<revision>/assets-manifest.json   ← written atomically after AJV validation, read by Template Coder
 ```
 
 The `assets-manifest.json` shape is pinned by
@@ -264,15 +264,25 @@ node tools\asset-resolver\src\cli.mjs `
 artwork (photographs, logos, signature scans). When `images` is non-empty, the
 resolver creates `<revision>/assets/images/` and checks each entry:
 
-- If the expected file already exists in `<revision>/assets/images/`, it logs
-  `ok`.
-- If a safe relative local path (`source`, `path`, or `file`) exists inside the
-  revision directory (or its project root when the revision lives under
+- The destination name is the basename of `file`, else the entry's `token` /
+  `id` / `name` (with the extension of `path`, `source` or `format` when it has
+  none), else the basename of `path`. Names are matched exactly, case included.
+- If that file already exists in `<revision>/assets/images/`, it logs `ok`. An
+  entry whose name has no extension also accepts `<name>.png`, `.jpg`, `.jpeg`,
+  `.svg` or `.webp`.
+- Otherwise, if `path`, `file` or `source` names a file inside the revision
+  directory (or its project root when the revision lives under
   `<project>/revisions/<id>`), it copies the file atomically into
-  `<revision>/assets/images/<safeFileName>` (rejecting path traversal,
-  backslashes, absolute paths, drive letters, and escaping symlinks).
-- Otherwise it logs actionable `manual_drop_required` guidance naming the
-  expected destination under `assets/images/`.
+  `<revision>/assets/images/`. Escaping symlinks and junctions are refused.
+- Otherwise it logs `manual_drop_required` with the expected destination.
+
+`file` and `path` are locations: path traversal, backslashes, absolute paths
+and drive letters fail the request. `source` is provenance (`user-supplied`, a
+URL, `reference crop: top-right`); it is used as a place to copy from only when
+it is itself a safe relative path, and is otherwise ignored.
+
+The manifest is checked against the schema before any icon or image file is
+replaced, so a refused manifest leaves the revision's assets as they were.
 
 To stay strictly compliant with `schemas/assets-manifest.schema.json`
 (`additionalProperties: false`), `assets-manifest.json` never adds an
@@ -287,8 +297,8 @@ when:
 - `asset-request.json` is missing, malformed, has duplicate
   tokens/roles/image identifiers, or contains unsafe identifiers or paths
   (path traversal `..`, `/`, `\`, colons/drive letters, NUL/control characters,
-  Windows reserved device names like `CON`/`NUL`/`COM1`, or malformed Iconify
-  `prefix:name` segments)
+  Windows reserved device names like `CON`/`NUL`/`COM1`, malformed Iconify
+  `prefix:name` segments, or an icon `color` that is not `#RRGGBB`/`#RRGGBBAA`)
 - An unknown CLI flag is passed
 - An iconify HTTP call returns a non-2xx response or empty body
 - `tools/schema-validate` is not installed (`npm run setup`) or

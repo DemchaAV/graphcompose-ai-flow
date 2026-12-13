@@ -23,11 +23,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  IMAGE_EXTENSIONS,
   assertPathInsideDir,
+  planImageEntries,
   readAssetRequest,
   validateFontRole,
   validateIconSet,
-  validateRelativeAssetPath,
   validateSafeToken,
 } from "./plan-reader.mjs";
 import { pickIcon, formatIconRef, rasterizeSvg } from "./iconify.mjs";
@@ -39,7 +40,6 @@ import { loadManifestValidator, writeFileAtomic, writeManifestAtomic } from "./m
 
 const SCRIPT = fileURLToPath(import.meta.url);
 const KNOWN_FLAGS = new Set(["revision", "request", "version", "skill-pack", "playwright"]);
-const SAFE_FORMAT_EXT_RE = /^[a-zA-Z0-9]{1,10}$/;
 
 function isMainModule() {
   if (!process.argv[1]) return false;
@@ -97,9 +97,9 @@ export async function runCli(argv, deps = {}) {
   const iconsDir = path.join(assetsDir, "icons");
   const fontsDir = path.join(assetsDir, "fonts");
   const imagesDir = path.join(assetsDir, "images");
-  await fs.mkdir(iconsDir, { recursive: true });
-  await fs.mkdir(fontsDir, { recursive: true });
-  await assertRealPathInsideDir(iconsDir, revisionDir, "icons output directory");
+  await fs.mkdir(revisionDir, { recursive: true });
+  await ensureContainedDir(iconsDir, revisionDir, "icons output directory");
+  await ensureContainedDir(fontsDir, revisionDir, "fonts output directory");
 
   const fontOptions = {
     revisionDir,
@@ -108,7 +108,7 @@ export async function runCli(argv, deps = {}) {
     ...(skillPackFlag !== undefined ? { skillPack: skillPackFlag } : {}),
   };
 
-  const iconResults = await resolveIcons(
+  const { results: iconResults, writes: iconWrites } = await resolveIcons(
     request.icons,
     iconsDir,
     flags.playwright === true,
@@ -116,9 +116,6 @@ export async function runCli(argv, deps = {}) {
     deps,
   );
   const fontResults = resolveFonts(request.fonts, log, fontOptions);
-  const imageResults = request.images.length > 0
-    ? await resolveImages(request.images, revisionDir, imagesDir, log)
-    : [];
 
   // Strict contract: schemas/assets-manifest.schema.json declares
   // additionalProperties: false with only schemaVersion, generatedAt,
@@ -131,6 +128,22 @@ export async function runCli(argv, deps = {}) {
     icons: iconResults,
     fonts: fontResults,
   };
+
+  // Check the manifest before any icon or image file is replaced, so a request
+  // the manifest schema refuses leaves the revision's assets as they were.
+  if (resolvedValidator !== undefined) {
+    const verdict = await resolvedValidator(JSON.parse(JSON.stringify(manifest)));
+    if (!verdict || verdict.valid !== true) {
+      const detail = verdict?.errors ? String(verdict.errors) : "unknown schema validation failure";
+      throw new Error(`assets-manifest.json failed schema validation: ${detail}; no asset files were changed`);
+    }
+  }
+  for (const { filePath, bytes } of iconWrites) {
+    await writeFileAtomic(filePath, bytes);
+  }
+  const imageResults = request.images.length > 0
+    ? await resolveImages(request.images, revisionDir, imagesDir, log)
+    : [];
 
   const manifestPath = path.join(revisionDir, "assets-manifest.json");
   await writeManifest(manifestPath, manifest, manifestOptions);
@@ -172,6 +185,7 @@ async function resolveIcons(iconRequests, iconsDir, useVisual, log, deps = {}) {
   const visualSelectFn = deps.visualSelectIcon ?? visualSelectIcon;
 
   const results = {};
+  const writes = [];
   for (const iconRequest of iconRequests) {
     const token = validateSafeToken(iconRequest.token, "icon token");
     if (iconRequest.iconSet !== undefined && iconRequest.iconSet !== null) {
@@ -222,7 +236,7 @@ async function resolveIcons(iconRequests, iconsDir, useVisual, log, deps = {}) {
       iconsDir,
       `icon "${token}" output path`,
     );
-    await writeFileAtomic(filePath, bytes);
+    writes.push({ filePath, bytes });
 
     results[token] = {
       iconSet: formatIconRef(choice.prefix, choice.name),
@@ -245,7 +259,7 @@ async function resolveIcons(iconRequests, iconsDir, useVisual, log, deps = {}) {
       + (compatibility.droppedKinds.length ? `  [svg content dropped: ${compatibility.droppedKinds.join(", ")}]` : ""),
     );
   }
-  return results;
+  return { results, writes };
 }
 
 function resolveFonts(fontRequests, log, options = {}) {
@@ -282,36 +296,26 @@ function inferProjectRoot(revisionDir) {
   return projectRoot;
 }
 
-function deriveImageFileName(imageEntry, identifier, index) {
-  if (typeof imageEntry.file === "string") {
-    return validateSafeToken(path.posix.basename(imageEntry.file), `image #${index} filename`);
-  }
-  if (identifier !== null) {
-    const idExt = path.posix.extname(identifier);
-    if (!idExt) {
-      const sourcePath = typeof imageEntry.source === "string"
-        ? imageEntry.source
-        : (typeof imageEntry.path === "string" ? imageEntry.path : null);
-      const sourceExt = sourcePath ? path.posix.extname(sourcePath) : "";
-      if (sourceExt && sourceExt.length > 1) {
-        return validateSafeToken(`${identifier}${sourceExt}`, `image "${identifier}" filename`);
-      }
-      if (typeof imageEntry.format === "string" && SAFE_FORMAT_EXT_RE.test(imageEntry.format.trim())) {
-        return validateSafeToken(
-          `${identifier}.${imageEntry.format.trim().toLowerCase()}`,
-          `image "${identifier}" filename`,
-        );
-      }
+/**
+ * Create `targetDir` (and each missing parent below `baseDir`) one level at a
+ * time, checking after every level that the real path is still inside
+ * `baseDir`. A junction or symlink at `<revision>/assets` is refused before
+ * anything is created in its target.
+ */
+async function ensureContainedDir(targetDir, baseDir, label) {
+  const base = path.resolve(baseDir);
+  const rel = path.relative(base, path.resolve(targetDir));
+  assertPathInsideDir(path.resolve(targetDir), base, label);
+  let current = base;
+  for (const part of rel.split(path.sep)) {
+    current = path.join(current, part);
+    try {
+      await fs.mkdir(current);
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
     }
-    return validateSafeToken(identifier, `image "${identifier}" filename`);
+    await assertRealPathInsideDir(current, base, label);
   }
-  const fallbackPath = typeof imageEntry.path === "string"
-    ? imageEntry.path
-    : (typeof imageEntry.source === "string" ? imageEntry.source : null);
-  if (fallbackPath) {
-    return validateSafeToken(path.posix.basename(fallbackPath), `image #${index} filename`);
-  }
-  return `image-${index + 1}`;
 }
 
 async function assertRealPathInsideDir(targetPath, baseDir, label) {
@@ -360,72 +364,53 @@ async function inspectContainedFile(candidatePath, baseDir, label) {
  * @returns {Promise<Array<{ id: string, status: "ok"|"staged"|"manual_drop_required", file: string, source?: string }>>}
  */
 export async function resolveImages(imageRequests, revisionDir, imagesDir, log) {
-  if (imageRequests.length === 0) return [];
-  await fs.mkdir(imagesDir, { recursive: true });
-  await assertRealPathInsideDir(imagesDir, revisionDir, "images output directory");
+  const plans = planImageEntries(imageRequests);
+  if (plans.length === 0) return [];
+  await ensureContainedDir(imagesDir, revisionDir, "images output directory");
 
   const projectRoot = inferProjectRoot(revisionDir);
   const searchRoots = projectRoot ? [revisionDir, projectRoot] : [revisionDir];
-  const seenDestFiles = new Set();
+  // Exact names, so a dropped "Logo.png" is not taken for "logo.png" on a
+  // case-insensitive file system while Linux would say it is missing.
+  const present = new Set(await fs.readdir(imagesDir));
+  const realImagesDir = await fs.realpath(imagesDir);
   const results = [];
 
-  for (let index = 0; index < imageRequests.length; index += 1) {
-    const imageEntry = imageRequests[index];
-    if (!imageEntry || typeof imageEntry !== "object" || Array.isArray(imageEntry)) {
-      throw new Error(`image entry #${index} must be an object`);
-    }
-    if (imageEntry.token !== undefined) {
-      validateSafeToken(imageEntry.token, `image #${index} token`);
-    }
-    if (imageEntry.id !== undefined) {
-      validateSafeToken(imageEntry.id, `image #${index} id`);
-    }
-    if (imageEntry.token === undefined && imageEntry.id === undefined && imageEntry.name !== undefined) {
-      validateSafeToken(imageEntry.name, `image #${index} name`);
-    }
+  for (const plan of plans) {
+    const { displayId, fileName, hasExtension } = plan;
+    const acceptedNames = hasExtension
+      ? [fileName]
+      : [fileName, ...IMAGE_EXTENSIONS.map((ext) => `${fileName}.${ext}`)];
 
-    const identifier = imageEntry.token ?? imageEntry.id ?? imageEntry.name ?? null;
-    const displayId = identifier ?? `image-${index + 1}`;
-    for (const pathField of ["file", "source", "path"]) {
-      if (imageEntry[pathField] !== undefined && imageEntry[pathField] !== null) {
-        validateRelativeAssetPath(imageEntry[pathField], `image "${displayId}" "${pathField}"`);
+    let existingName = null;
+    for (const name of acceptedNames) {
+      if (!present.has(name)) continue;
+      const candidate = assertPathInsideDir(
+        path.join(imagesDir, name),
+        imagesDir,
+        `image "${displayId}" destination path`,
+      );
+      if (await inspectContainedFile(candidate, imagesDir, `image "${displayId}" destination path`)) {
+        existingName = name;
+        break;
       }
     }
-
-    const safeFileName = deriveImageFileName(imageEntry, identifier, index);
-    const foldedDest = safeFileName.toLowerCase();
-    if (seenDestFiles.has(foldedDest)) {
-      throw new Error(`duplicate image destination filename "${safeFileName}" (entry "${displayId}")`);
-    }
-    seenDestFiles.add(foldedDest);
-    const destPath = assertPathInsideDir(
-      path.join(imagesDir, safeFileName),
-      imagesDir,
-      `image "${displayId}" destination path`,
-    );
-    const relativeDest = `assets/images/${safeFileName}`;
-
-    const existingDest = await inspectContainedFile(
-      destPath,
-      imagesDir,
-      `image "${displayId}" destination path`,
-    );
-    if (existingDest) {
+    if (existingName !== null) {
+      const relativeDest = `assets/images/${existingName}`;
       log(`image "${displayId}": ok -> ${relativeDest}`);
       results.push({ id: displayId, status: "ok", file: relativeDest });
       continue;
     }
 
-    const candidateRelPaths = [];
-    for (const pathField of ["source", "path", "file"]) {
-      const value = imageEntry[pathField];
-      if (typeof value === "string" && !candidateRelPaths.includes(value)) {
-        candidateRelPaths.push(value);
-      }
-    }
+    const destPath = assertPathInsideDir(
+      path.join(imagesDir, fileName),
+      imagesDir,
+      `image "${displayId}" destination path`,
+    );
+    const relativeDest = `assets/images/${fileName}`;
 
     let stagedFrom = null;
-    for (const relPath of candidateRelPaths) {
+    for (const relPath of plan.candidates) {
       for (const rootDir of searchRoots) {
         const candidatePath = assertPathInsideDir(
           path.resolve(rootDir, relPath),
@@ -437,7 +422,15 @@ export async function resolveImages(imageRequests, revisionDir, imagesDir, log) 
           rootDir,
           `image "${displayId}" source path`,
         );
-        if (foundRealPath) {
+        // The destination folder is never a source: the exact-name check above
+        // already answered for it, and a case-insensitive file system would
+        // otherwise "stage" Logo.png onto logo.png.
+        const relToImages = foundRealPath ? path.relative(realImagesDir, foundRealPath) : "";
+        const insideImagesDir = foundRealPath !== null
+          && relToImages !== ""
+          && !relToImages.startsWith("..")
+          && !path.isAbsolute(relToImages);
+        if (foundRealPath && !insideImagesDir) {
           const bytes = await fs.readFile(foundRealPath);
           await writeFileAtomic(destPath, bytes);
           stagedFrom = relPath;
@@ -451,8 +444,11 @@ export async function resolveImages(imageRequests, revisionDir, imagesDir, log) 
       log(`image "${displayId}": staged from ${stagedFrom} -> ${relativeDest}`);
       results.push({ id: displayId, status: "staged", source: stagedFrom, file: relativeDest });
     } else {
-      log(`image "${displayId}": manual_drop_required - place artwork at ${relativeDest}`);
-      results.push({ id: displayId, status: "manual_drop_required", file: relativeDest });
+      const expected = hasExtension
+        ? relativeDest
+        : `${relativeDest}.{${IMAGE_EXTENSIONS.join(",")}}`;
+      log(`image "${displayId}": manual_drop_required - place artwork at ${expected}`);
+      results.push({ id: displayId, status: "manual_drop_required", file: expected });
     }
   }
 

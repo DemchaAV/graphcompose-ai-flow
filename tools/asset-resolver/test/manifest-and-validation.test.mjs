@@ -26,6 +26,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   assertPathInsideDir,
+  planImageEntries,
   readAssetRequest,
   validateFontRole,
   validateIconSet,
@@ -281,6 +282,14 @@ test("validateRelativeAssetPath and assertPathInsideDir enforce strict path cont
       `expected validateRelativeAssetPath to reject ${JSON.stringify(bad)}`,
     );
   }
+  // A ".." segment is refused as traversal, not only by the trailing-dot rule.
+  for (const traversal of ["../escape.png", "a/../b.png", "a/b/.."]) {
+    assert.throws(
+      () => validateRelativeAssetPath(traversal, "image file"),
+      /path traversal \(".."\) is not allowed/,
+      `expected ${JSON.stringify(traversal)} to be refused as path traversal`,
+    );
+  }
 
   const base = path.resolve(os.tmpdir(), "gc-containment-base");
   const inside = path.join(base, "phone.svg");
@@ -389,9 +398,46 @@ test("readAssetRequest returns validated icons, fonts, and images[] and rejects 
     fs.writeFileSync(reqPath, JSON.stringify({
       icons: [],
       fonts: [],
-      images: [{ id: "headshot", source: "../../etc/passwd" }],
+      images: [{ id: "headshot", path: "../../etc/passwd" }],
     }));
     await assert.rejects(() => readAssetRequest(reqPath), /path traversal/);
+
+    // `source` is provenance: free text, URLs and traversal-looking values are
+    // accepted and never become a place to copy from.
+    fs.writeFileSync(reqPath, JSON.stringify({
+      icons: [],
+      fonts: [],
+      images: [
+        { token: "photo", source: "https://images.example.com/photo-1.jpg" },
+        { id: "room-photo", source: "reference-crop: top-right" },
+        { token: "world-map", source: "Natural Earth 110m, via a vector tracer — public domain" },
+        { id: "headshot", source: "../../etc/passwd" },
+        { role: "signature", source: "user-supplied" },
+      ],
+    }));
+    const provenance = await readAssetRequest(reqPath);
+    assert.equal(provenance.images.length, 5);
+    const plans = planImageEntries(provenance.images);
+    assert.deepEqual(plans.map((p) => p.fileName), ["photo", "room-photo", "world-map", "headshot", "user-supplied"]);
+    assert.deepEqual(plans[0].candidates, []);
+    assert.deepEqual(plans[1].candidates, []);
+    assert.deepEqual(plans[3].candidates, []);
+
+    // Unsafe derived filename from `path` fails at read time, before any icon work
+    fs.writeFileSync(reqPath, JSON.stringify({
+      icons: [],
+      fonts: [],
+      images: [{ path: "art/my logo.png" }],
+    }));
+    await assert.rejects(() => readAssetRequest(reqPath), /filename/);
+
+    // Colliding destinations fail at read time too
+    fs.writeFileSync(reqPath, JSON.stringify({
+      icons: [],
+      fonts: [],
+      images: [{ id: "logo", path: "a/logo.png" }, { id: "logo.png" }],
+    }));
+    await assert.rejects(() => readAssetRequest(reqPath), /duplicate image destination filename "logo\.png"/);
 
     // Non-object image entry rejected
     fs.writeFileSync(reqPath, JSON.stringify({
@@ -695,6 +741,8 @@ test("CLI processes images[] (ok, revision-local staged, project-root staged, ma
     const revSourceBytes = Buffer.from("REVISION-STAGED-SVG");
     const projSourceBytes = Buffer.from("PROJECT-REF-JPG");
     fs.writeFileSync(path.join(revisionDir, "assets", "images", "existing.png"), existingBytes);
+    fs.writeFileSync(path.join(revisionDir, "assets", "images", "portrait.png"), Buffer.from("DROPPED-PORTRAIT"));
+    fs.writeFileSync(path.join(revisionDir, "assets", "images", "Badge.png"), Buffer.from("WRONG-CASE"));
     fs.writeFileSync(path.join(revisionDir, "raw", "brand.svg"), revSourceBytes);
     fs.writeFileSync(path.join(projectRoot, "reference", "headshot.jpg"), projSourceBytes);
 
@@ -708,6 +756,9 @@ test("CLI processes images[] (ok, revision-local staged, project-root staged, ma
           { token: "brand", source: "raw/brand.svg" },
           { id: "headshot", path: "reference/headshot.jpg" },
           { id: "signature", file: "assets/images/signature.png" },
+          { id: "portrait", source: "user-supplied" },
+          { token: "photo", source: "https://images.example.com/photo-1.jpg" },
+          { id: "badge", file: "assets/images/badge.png" },
         ],
       }),
     );
@@ -747,6 +798,11 @@ test("CLI processes images[] (ok, revision-local staged, project-root staged, ma
     assert.match(output, /image "brand": staged from raw\/brand\.svg -> assets\/images\/brand\.svg/);
     assert.match(output, /image "headshot": staged from reference\/headshot\.jpg -> assets\/images\/headshot\.jpg/);
     assert.match(output, /image "signature": manual_drop_required - place artwork at assets\/images\/signature\.png/);
+    // No extension in the request: a dropped <id>.png is found, and the guidance names the extensions.
+    assert.match(output, /image "portrait": ok -> assets\/images\/portrait\.png/);
+    assert.match(output, /image "photo": manual_drop_required - place artwork at assets\/images\/photo\.\{png,jpg,jpeg,svg,webp\}/);
+    // Exact-case match on every platform: Badge.png does not satisfy badge.png.
+    assert.match(output, /image "badge": manual_drop_required - place artwork at assets\/images\/badge\.png/);
 
     // Verify manifest is strictly schema-compliant and has NO top-level `images` key
     const manifest = JSON.parse(fs.readFileSync(path.join(revisionDir, "assets-manifest.json"), "utf8"));
@@ -831,6 +887,126 @@ test("CLI does not create assets/images when request has no images, rejects --no
     );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runCli fails closed on a missing validator before creating asset directories or fetching icons", async () => {
+  const dir = makeTempDir("gc-cli-failclosed-order-");
+  try {
+    const revisionDir = path.join(dir, "revision-001");
+    fs.mkdirSync(revisionDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(revisionDir, "asset-request.json"),
+      JSON.stringify({
+        icons: [{ token: "phone", iconSet: "mdi:phone-outline" }],
+        fonts: [],
+        images: [{ id: "logo", file: "assets/images/logo.png" }],
+      }),
+    );
+
+    let pickCalls = 0;
+    let downloadCalls = 0;
+    await assert.rejects(
+      () => runCli(["--revision", revisionDir], {
+        log: () => {},
+        manifestOptions: { schemaValidateDir: path.join(dir, "no-such-schema-validate") },
+        pickIcon: async () => {
+          pickCalls += 1;
+          return { prefix: "mdi", name: "phone-outline", source: "explicit" };
+        },
+        downloadIconSvg: async () => {
+          downloadCalls += 1;
+          return Buffer.from("<svg/>");
+        },
+      }),
+      /npm run setup/,
+    );
+    assert.equal(pickCalls, 0, "no icon lookup may run before the validator is loaded");
+    assert.equal(downloadCalls, 0, "no icon download may run before the validator is loaded");
+    assert.equal(fs.existsSync(path.join(revisionDir, "assets")), false, "fail-closed run must not create assets/");
+    assert.equal(fs.existsSync(path.join(revisionDir, "assets-manifest.json")), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runCli checks the manifest before replacing icon or image files", async () => {
+  const dir = makeTempDir("gc-cli-preflight-");
+  try {
+    const revisionDir = path.join(dir, "revision-001");
+    fs.mkdirSync(path.join(revisionDir, "raw"), { recursive: true });
+    fs.writeFileSync(path.join(revisionDir, "raw", "logo.png"), Buffer.from("LOGO"));
+    fs.writeFileSync(
+      path.join(revisionDir, "asset-request.json"),
+      JSON.stringify({
+        icons: [{ token: "phone", iconSet: "mdi:phone-outline", color: "#111111" }],
+        fonts: [],
+        images: [{ id: "logo", path: "raw/logo.png" }],
+      }),
+    );
+    const firstSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#111111" d="M2 2 L22 22 Z"/></svg>');
+    const secondSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#ff0000" d="M2 2 L22 22 Z"/></svg>');
+    const pick = async () => ({ prefix: "mdi", name: "phone-outline", source: "explicit" });
+    const validateManifest = await activeManifestValidator();
+    await runCli(["--revision", revisionDir], {
+      log: () => {},
+      validateManifest,
+      pickIcon: pick,
+      downloadIconSvg: async () => firstSvg,
+    });
+    const iconPath = path.join(revisionDir, "assets", "icons", "phone.svg");
+    const manifestPath = path.join(revisionDir, "assets-manifest.json");
+    const manifestBefore = fs.readFileSync(manifestPath, "utf8");
+    assert.deepEqual(fs.readFileSync(iconPath), firstSvg);
+    fs.rmSync(path.join(revisionDir, "assets", "images", "logo.png"));
+
+    await assert.rejects(
+      () => runCli(["--revision", revisionDir], {
+        log: () => {},
+        validateManifest: () => ({ valid: false, errors: "data/fonts/body/weights must NOT have duplicate items" }),
+        pickIcon: pick,
+        downloadIconSvg: async () => secondSvg,
+      }),
+      /failed schema validation.*no asset files were changed/,
+    );
+    assert.deepEqual(fs.readFileSync(iconPath), firstSvg, "icon must not be replaced when the manifest is refused");
+    assert.equal(fs.readFileSync(manifestPath, "utf8"), manifestBefore);
+    assert.equal(fs.existsSync(path.join(revisionDir, "assets", "images", "logo.png")), false, "no image is staged when the manifest is refused");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runCli refuses a junctioned assets directory before creating anything in its target", async () => {
+  const root = makeTempDir("gc-cli-assets-junction-");
+  try {
+    const outsideDir = path.join(root, "outside");
+    const revisionDir = path.join(root, "revision-001");
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.mkdirSync(revisionDir, { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(revisionDir, "assets"), process.platform === "win32" ? "junction" : "dir");
+    fs.writeFileSync(
+      path.join(revisionDir, "asset-request.json"),
+      JSON.stringify({ icons: [], fonts: [] }),
+    );
+    await assert.rejects(
+      () => runCli(["--revision", revisionDir], { log: () => {}, validateManifest: strictStructuralValidator }),
+      /outside allowed directory/,
+    );
+    assert.deepEqual(fs.readdirSync(outsideDir), [], "nothing may be created through the junction");
+
+    // A junction one level down (assets/fonts) is refused the same way.
+    const fontsRev = path.join(root, "revision-002");
+    fs.mkdirSync(path.join(fontsRev, "assets"), { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(fontsRev, "assets", "fonts"), process.platform === "win32" ? "junction" : "dir");
+    fs.writeFileSync(path.join(fontsRev, "asset-request.json"), JSON.stringify({ icons: [], fonts: [] }));
+    await assert.rejects(
+      () => runCli(["--revision", fontsRev], { log: () => {}, validateManifest: strictStructuralValidator }),
+      /fonts output directory .*outside allowed directory/,
+    );
+    assert.equal(fs.existsSync(path.join(fontsRev, "assets-manifest.json")), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
