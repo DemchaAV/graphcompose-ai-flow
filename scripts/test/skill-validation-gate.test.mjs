@@ -24,9 +24,11 @@ import {
   HALT_EXIT_CODE,
   SkillGateHalt,
   STRICT_ENV,
+  STRICT_REPORT_PLACEHOLDER,
   evaluateSkillValidationGate,
   retargetChecklistLink,
 } from "../lib/skill-validation-gate.mjs";
+import { availableSkillPacks } from "../lib/version-resolver.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -205,6 +207,7 @@ function cachedFiles(ctx) {
 }
 
 const KEY = "a".repeat(64);
+const REMOVE_KEY = new RegExp(`${KEY}\\b.*Remove it with \`node ".*skill-validation-cache\\.mjs" delete --key ${KEY}\``);
 
 test("a clean MISS on a flat 1.7 pack validates locally, stores, then HITs", () => {
   const ctx = install("flat", { packs: ["1.7"], fixtures: true });
@@ -242,6 +245,29 @@ test("fixture coverage is claimed only when the CI fixtures pin the project's ve
   gate(bare, project("2.2.0", "graphcompose-2.2"));
   assert.match(fs.readFileSync(reportPath(bare), "utf8"), /No CI skill-fixtures matrix was found/);
 });
+
+test("a fixture's version is the one its dependency uses, not the first one its pom mentions", () => {
+  // A commented-out property before the real one: the version resolver skips
+  // it, and the gate must read the pom the same way.
+  const ctx = install("pom-comment", { packs: ["2.2"], fixtures: true });
+  for (const fixture of fs.readdirSync(path.join(ctx.root, "examples", "skill-fixtures"))) {
+    const pom = path.join(ctx.root, "examples", "skill-fixtures", fixture, "pom.xml");
+    if (!fs.existsSync(pom)) continue;
+    const xml = fs.readFileSync(pom, "utf8");
+    fs.writeFileSync(pom, xml.replace("<properties>", "<properties>\n    <!-- <graphcompose.version>1.7.0</graphcompose.version> -->"));
+  }
+  gate(ctx, project("2.2.0", "graphcompose-2.2"));
+  assert.match(fs.readFileSync(reportPath(ctx), "utf8"), /against GraphCompose `2\.2\.0`, the version this project\npins/);
+});
+
+for (const { line } of availableSkillPacks(REPO_ROOT)) {
+  test(`the ${line} pack in this repository passes the gate on a cold cache, then replays`, () => {
+    const ctx = install(`pack-${line}`, { packs: [line] });
+    const first = gate(ctx, project(`${line}.0`, `graphcompose-${line}`));
+    assert.equal(first.source, "fresh");
+    assert.deepEqual(gate(ctx, project(`${line}.0`, `graphcompose-${line}`)), { ...first, source: "cache" });
+  });
+}
 
 for (const line of ["2.3", "2.4", "2.5", "2.6"]) {
   test(`the ${line} bundle pack passes the local bundle checks on a cold cache`, () => {
@@ -404,6 +430,44 @@ test("GRAPHCOMPOSE_STRICT_SKILL_GATE=1 refuses a clean MISS but replays a stored
   assert.equal(gate(ctx, project("2.2.0", "graphcompose-2.2"), { [STRICT_ENV]: "1" }).source, "cache");
 });
 
+test("the strict-mode halt prints a store command that runs as printed and unblocks the key", () => {
+  const ctx = install("strict-remedy", { packs: ["2.2"] });
+  const proj = project("2.2.0", "graphcompose-2.2");
+  let message = "";
+  try {
+    gate(ctx, proj, { [STRICT_ENV]: "1" });
+  } catch (err) {
+    message = err.message;
+  }
+  const command = /`(node "[^`]+)`/.exec(message)?.[1];
+  assert.ok(command, `no command in: ${message}`);
+  const argv = command.match(/"[^"]*"|\S+/g).map((token) => token.replace(/^"(.*)"$/, "$1"));
+  assert.equal(argv[0], "node");
+  assert.ok(argv.includes(STRICT_REPORT_PLACEHOLDER), command);
+
+  // From somewhere that is not the install, the way someone pastes it.
+  const elsewhere = tempDir("strict-remedy-cwd");
+  const runAs = (report) =>
+    spawnSync(process.execPath, argv.slice(1).map((a) => (a === STRICT_REPORT_PLACEHOLDER ? report : a)), {
+      cwd: elsewhere,
+      encoding: "utf8",
+      env: ctx.env,
+    });
+  const empty = path.join(elsewhere, "empty.md");
+  fs.writeFileSync(empty, "");
+  assert.equal(runAs(empty).status, 2, "an empty report must be refused, not cached");
+  assert.deepEqual(cachedFiles(ctx), []);
+
+  const report = path.join(elsewhere, "validator-report.md");
+  fs.writeFileSync(report, "# Skill Validation Report\n\nverdict: pass\n");
+  const stored = runAs(report);
+  assert.equal(stored.status, 0, stored.stderr);
+  const replay = gate(ctx, proj, { [STRICT_ENV]: "1" });
+  assert.equal(replay.source, "cache");
+  assert.equal(replay.key, JSON.parse(stored.stdout).key);
+  assert.equal(fs.readFileSync(reportPath(ctx), "utf8"), "# Skill Validation Report\n\nverdict: pass\n");
+});
+
 test("every lookup answer other than a well-formed pass or a clean MISS halts", () => {
   const hit = (entry) => ({ status: 0, stdout: JSON.stringify({ key: KEY, entry }) });
   const cases = [
@@ -422,6 +486,11 @@ test("every lookup answer other than a well-formed pass or a clean MISS halts", 
     fakeCli(ctx.root, { lookup });
     assertHalts(() => gate(ctx, project("2.2.0", "graphcompose-2.2")), pattern, label);
     assert.ok(!fs.existsSync(reportPath(ctx)), `${label}: no report may be written`);
+    if (lookup.status === 0 && !/without a valid key/.test(pattern.source)) {
+      // A HIT is final, so a bad entry blocks its key until it is deleted:
+      // the halt names the whole key and the command that deletes it.
+      assertHalts(() => gate(ctx, project("2.2.0", "graphcompose-2.2")), REMOVE_KEY, `${label}: remedy`);
+    }
   }
 
   const halted = install("lookup-halt", { packs: ["2.2"] });
@@ -443,7 +512,17 @@ test("a failed key or store on a MISS halts and leaves no report", () => {
     ["key not hex", { lookup: miss, key: { status: 0, stdout: JSON.stringify({ key: "xyz" }) } }, /could not compute the cache key/],
     ["no files", { lookup: miss, key: { status: 0, stdout: JSON.stringify({ key: KEY, breakdown: { skillPackFileCount: 0 } }) } }, /no hashable files/],
     ["store error", { lookup: miss, key: keyOk, store: { status: 3, stderr: "EACCES: permission denied" } }, /storing the verdict failed \(exit 3\).*EACCES/],
-    ["store other key", { lookup: miss, key: keyOk, store: { status: 0, stdout: JSON.stringify({ key: "b".repeat(64) }) } }, /the pack changed during the check/],
+    ["store other key", { lookup: miss, key: keyOk, store: { status: 0, stdout: JSON.stringify({ key: "b".repeat(64) }) } }, /the pack changed during the check\.$/],
+    [
+      "store other key, delete fails",
+      {
+        lookup: miss,
+        key: keyOk,
+        store: { status: 0, stdout: JSON.stringify({ key: "b".repeat(64) }) },
+        delete: { status: 3, stderr: "EPERM: operation not permitted" },
+      },
+      new RegExp(`the pack changed during the check\\. The unvalidated pass under ${"b".repeat(64)} could not be removed \\(EPERM.*delete --key ${"b".repeat(64)}\``),
+    ],
   ];
   for (const [label, answers, pattern] of cases) {
     const ctx = install(`miss-${label.replace(/\W/g, "-")}`, { packs: ["2.2"] });
@@ -451,7 +530,7 @@ test("a failed key or store on a MISS halts and leaves no report", () => {
     assertHalts(() => gate(ctx, project("2.2.0", "graphcompose-2.2")), pattern, label);
     assert.ok(!fs.existsSync(reportPath(ctx)), `${label}: no report may be written`);
     const deletes = cliCalls(ctx.root).filter((argv) => argv[0] === "delete");
-    if (label === "store other key") {
+    if (label.startsWith("store other key")) {
       assert.deepEqual(deletes, [["delete", "--key", "b".repeat(64)]], "the pass stored under the wrong key is taken back out");
     } else {
       assert.deepEqual(deletes, []);

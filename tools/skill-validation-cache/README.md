@@ -71,7 +71,8 @@ skill-validation-cache lookup \
   --skills layout-primitives,tables,themes-and-colors \
   --skill-pack skills/versions/graphcompose-1.7
 
-# 3. Store after a real validation run (reportBody from stdin or file)
+# 3. Store after a real validation run (reportBody from a piped stdin or
+#    --report <file>; an empty report is refused with exit 2)
 cat skill-validation-report.md | skill-validation-cache store \
   --target io.github.demchaav:graph-compose:1.7.0 \
   --skills layout-primitives,tables,themes-and-colors \
@@ -95,6 +96,10 @@ wins (same order as the asset-resolver's icon cache):
 4. `PLUGIN_DATA`, then `CLAUDE_PLUGIN_DATA` → `<dir>/cache/skill-validation`;
 5. `~/.cache/graphcompose-flow/skill-validation`.
 
+Give the environment variables as absolute paths: a relative one resolves
+against the working directory of whoever runs the CLI, which for the
+render gate is the harness install.
+
 Keys are the 64-hex sha256 above and nothing else: `lookup`, `store`
 and `delete` refuse any other key, so `delete --key ../x` cannot reach
 outside the cache. A store writes a uniquely named temp file and
@@ -116,6 +121,10 @@ whose report says what it rests on, and goes on. With
 `GRAPHCOMPOSE_STRICT_SKILL_GATE=1` a miss stops the render instead;
 a verdict already in the cache is still replayed (entries do not record
 who stored them, so that includes a pass a non-strict render stored).
+The halt prints the exact `store` command for the missing key, with
+absolute paths and every skill id from `skills/skill-manifest.json`;
+only the report file is left to fill in. A halt on a bad cached entry
+prints the full key and the `delete` command that removes it.
 Keys from before the recursive walk do not match any more, so entries
 stored by an older version are simply not found.
 
@@ -124,8 +133,11 @@ stored by an older version are simply not found.
 The recommended sequence inside a `scripts/validate-skills.mjs` run:
 
 1. **Compute the key.** `skill-validation-cache key …` against the
-   resolved coordinate + the covered skills list from the
-   architecture plan.
+   resolved coordinate + the covered skills list. The render gate
+   keys on every skill id in `skills/skill-manifest.json`, so a
+   verdict meant for it (strict mode included) must be stored with
+   that full list; one keyed on the architecture plan's subset is
+   never looked up by the gate.
 2. **Look it up.** If exit 0, copy `entry.reportBody` verbatim into
    the revision's `skill-validation-report.md` (the trailing
    `verdict:` line is preserved). DO NOT re-fixture. Hand off to the

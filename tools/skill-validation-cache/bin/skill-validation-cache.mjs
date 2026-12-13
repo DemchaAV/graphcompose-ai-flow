@@ -11,7 +11,9 @@
  *   store --target <coord> --skills <id,id,...> --skill-pack <dir>
  *         --verdict <pass|halt> [--reason <text>] [--report <path>] [--cache <dir>]
  *     Writes the verdict to cache. The report body is read from the
- *     given file path, or from stdin if --report is omitted.
+ *     given file path, or from piped stdin if --report is omitted (a
+ *     terminal stdin needs --report). An empty report is a usage error:
+ *     the render gate refuses a cached entry with no report body.
  *
  *   key --target <coord> --skills <id,id,...> --skill-pack <dir>
  *     Prints the cache key the other subcommands would compute.
@@ -138,9 +140,19 @@ async function cmdStore(opts) {
   }
   const cacheDir = cacheDirFrom(opts);
   if (opts.reason !== undefined) requireOpt(opts, 'reason');
+  if (opts.report === undefined && process.stdin.isTTY) {
+    console.error('error: --report <path> is required when stdin is a terminal');
+    process.exit(2);
+  }
   const reportBody = opts.report !== undefined
     ? await fs.readFile(path.resolve(requireOpt(opts, 'report')), 'utf8')
     : await readStdin();
+  // The render gate halts on an entry without a report body, and a HIT is
+  // final, so an empty store would block that key until it is deleted.
+  if (reportBody.trim() === '') {
+    console.error('error: the report is empty; pass --report <path> or pipe the report on stdin');
+    process.exit(2);
+  }
 
   const { key, breakdown } = await computeCacheKey({
     targetCoordinate,

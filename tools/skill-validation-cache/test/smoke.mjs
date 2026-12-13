@@ -248,6 +248,33 @@ async function atomicStoreChecks(tmpRoot) {
   console.log('smoke: atomic store (unique temp, cleanup, retry) = ok');
 }
 
+// The render gate halts on a cached entry with no report body, and a HIT is
+// final, so an empty store would block its key until someone deletes it.
+async function emptyReportChecks(tmpRoot) {
+  const cacheDir = path.join(tmpRoot, 'empty-report-cache');
+  const base = ['store', '--target', TARGET, '--skills', SKILLS, '--skill-pack', SKILL_PACK,
+    '--verdict', 'pass', '--cache', cacheDir];
+  for (const [label, args, input] of [
+    ['empty stdin', base, ''],
+    ['whitespace stdin', base, ' \n\t\n'],
+    ['empty --report file', [...base, '--report', await writeEmpty(tmpRoot)], undefined],
+  ]) {
+    const result = run(args, { input });
+    assert.equal(result.status, 2, `${label}: store must refuse an empty report (got ${result.status})`);
+    assert.match(result.stderr, /the report is empty/, label);
+  }
+  const lookup = run(['lookup', '--target', TARGET, '--skills', SKILLS, '--skill-pack', SKILL_PACK,
+    '--cache', cacheDir]);
+  assert.equal(lookup.status, 1, 'a refused store must leave nothing cached');
+  console.log('smoke: empty report refused = ok');
+}
+
+async function writeEmpty(tmpRoot) {
+  const file = path.join(tmpRoot, 'empty-report.md');
+  await fs.writeFile(file, '\n');
+  return file;
+}
+
 async function main() {
   const cacheDir = await fs.mkdtemp(path.join(tmpdir(), 'svc-smoke-'));
   console.log(`smoke: temp cache dir = ${cacheDir}`);
@@ -322,6 +349,7 @@ async function main() {
     await keyValidationChecks(tmpRoot);
     await cacheDirChecks(tmpRoot);
     await atomicStoreChecks(tmpRoot);
+    await emptyReportChecks(tmpRoot);
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }

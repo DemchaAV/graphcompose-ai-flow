@@ -41,13 +41,16 @@ import path from "node:path";
 
 import { assertPathInside, validateBuildVersion } from "./input-validation.mjs";
 import { packLayout } from "./pack-surface.mjs";
-import { compareVersions } from "./version-resolver.mjs";
+import { compareVersions, readPinnedVersion } from "./version-resolver.mjs";
 
 /** Set to "1" to refuse a render on a cache MISS instead of validating locally. */
 export const STRICT_ENV = "GRAPHCOMPOSE_STRICT_SKILL_GATE";
 
 /** Exit status of a render the gate stopped. */
 export const HALT_EXIT_CODE = 4;
+
+/** Where the strict-mode halt's printed `store` command wants the report file. */
+export const STRICT_REPORT_PLACEHOLDER = "<report.md>";
 
 const CACHE_KEY_PATTERN = /^[0-9a-f]{64}$/;
 
@@ -112,18 +115,21 @@ export function evaluateSkillValidationGate({ repoRoot, revisionDir, project, en
   const baseArgs = ["--target", targetCoordinate, "--skills", skillIds.join(","), "--skill-pack", skillPackDir];
   const runCli = (args, input) =>
     spawnSync(process.execPath, [cacheCli, ...args], { cwd: repoRoot, encoding: "utf8", env, input });
+  // A command the user can paste as printed: absolute paths, no PATH lookup.
+  const cliCommand = (args) => [`node "${cacheCli}"`, ...args].join(" ");
+  const removeHint = (key) => `Remove it with \`${cliCommand(["delete", "--key", key])}\`.`;
 
   log(`lookup target=${targetCoordinate} skills=${skillIds.length} pack=${skillPackRel}`);
   const lookup = runCli(["lookup", ...baseArgs]);
 
   if (lookup.status === 0) {
-    const { key, entry } = parseCacheHit(lookup.stdout);
+    const { key, entry } = parseCacheHit(lookup.stdout, removeHint);
     if (entry.verdict === "halt") {
       writeReport(revisionDir, entry.reportBody, repoRoot);
       halt(`cached verdict blocks the render. reason: ${entry.reason || "<none>"}. See skill-fix-report.md.`);
     }
     if (entry.verdict !== "pass") {
-      halt(`cached entry ${key.slice(0, 12)} has an unknown verdict ${JSON.stringify(entry.verdict)}`);
+      halt(`cached entry ${key} has an unknown verdict ${JSON.stringify(entry.verdict)}. ${removeHint(key)}`);
     }
     writeReport(revisionDir, entry.reportBody, repoRoot);
     log(`HIT key=${key.slice(0, 12)} verdict=pass`);
@@ -132,16 +138,24 @@ export function evaluateSkillValidationGate({ repoRoot, revisionDir, project, en
   if (lookup.status !== 1) {
     halt(
       `cache lookup failed (exit ${lookup.status ?? lookup.signal ?? "?"}): ${cliError(lookup)}. ` +
-        "A corrupt entry can be removed with `skill-validation-cache delete --key <key>`.",
+        `A corrupt entry can be removed with \`${cliCommand(["delete", "--key", "<key>"])}\`.`,
     );
   }
 
   if (env?.[STRICT_ENV] === "1") {
     halt(
       `cache MISS for ${targetCoordinate} with ${STRICT_ENV}=1 — only a verdict already in the cache ` +
-        "may be replayed. Store one with `skill-validation-cache store --target " +
-        `${targetCoordinate} --skills <every id in skills/skill-manifest.json> --skill-pack ${skillPackRel} ` +
-        "--verdict <pass|halt>`, or unset the variable.",
+        "may be replayed. Store the Skill Validator's verdict for exactly this key with `" +
+        cliCommand([
+          "store",
+          "--target", targetCoordinate,
+          "--skills", skillIds.join(","),
+          "--skill-pack", `"${skillPackDir}"`,
+          "--verdict", "pass",
+          "--report", STRICT_REPORT_PLACEHOLDER,
+        ]) +
+        `\` (with \`--verdict halt\` for a failing report, and ${STRICT_REPORT_PLACEHOLDER} the report file), ` +
+        "or unset the variable.",
     );
   }
 
@@ -184,10 +198,14 @@ export function evaluateSkillValidationGate({ repoRoot, revisionDir, project, en
   }
   if (storedKey !== key) {
     // The pass landed under a key nothing validated; take it back out.
+    let stuck = "";
     if (typeof storedKey === "string" && CACHE_KEY_PATTERN.test(storedKey)) {
-      runCli(["delete", "--key", storedKey]);
+      const removed = runCli(["delete", "--key", storedKey]);
+      if (removed.status !== 0) {
+        stuck = ` The unvalidated pass under ${storedKey} could not be removed (${cliError(removed)}). ${removeHint(storedKey)}`;
+      }
     }
-    halt(`the verdict was stored under ${String(storedKey).slice(0, 12)}, not ${key.slice(0, 12)}: the pack changed during the check`);
+    halt(`the verdict was stored under ${String(storedKey).slice(0, 12)}, not ${key.slice(0, 12)}: the pack changed during the check.${stuck}`);
   }
   writeReport(revisionDir, report, repoRoot);
   log(`STORED key=${key.slice(0, 12)} (local validation: ${checks.layout} pack, ${fileCount} files)`);
@@ -270,16 +288,16 @@ function readSkillIdsFromManifest(repoRoot) {
 }
 
 /** Validate the shape of a `lookup` hit; anything off is a halt, not a MISS. */
-function parseCacheHit(stdout) {
+function parseCacheHit(stdout, removeHint) {
   const parsed = safeParseJson(stdout);
   const key = parsed?.key;
   const entry = parsed?.entry;
   if (typeof key !== "string" || !CACHE_KEY_PATTERN.test(key)) {
     halt("cache lookup exited 0 without a valid key");
   }
-  if (!entry || typeof entry !== "object") halt(`cached entry ${key.slice(0, 12)} is not an object`);
+  if (!entry || typeof entry !== "object") halt(`cached entry ${key} is not an object. ${removeHint(key)}`);
   if (typeof entry.reportBody !== "string" || entry.reportBody.trim() === "") {
-    halt(`cached entry ${key.slice(0, 12)} has no reportBody`);
+    halt(`cached entry ${key} has no reportBody. ${removeHint(key)}`);
   }
   return { key, entry };
 }
@@ -541,14 +559,16 @@ function buildLocalValidationReport({ targetCoordinate, version, skillIds, skill
   );
 }
 
-/** `<graphcompose.version>` from each fixture's pom.xml, by fixture name. */
+/** The GraphCompose version each fixture's pom.xml depends on, by fixture name. */
 function readFixtureVersions(repoRoot, fixtures) {
   const out = new Map();
   for (const fixture of fixtures) {
     const pom = path.join(repoRoot, "examples", "skill-fixtures", fixture, "pom.xml");
     if (!fs.existsSync(pom)) continue;
-    const m = /<graphcompose\.version>\s*([^<\s]+)\s*<\/graphcompose\.version>/.exec(fs.readFileSync(pom, "utf8"));
-    if (m) out.set(fixture, m[1]);
+    // The version resolver's reader: comments and dependencyManagement-only
+    // pins do not count, and a property reference is resolved.
+    const pinned = readPinnedVersion(pom);
+    if (pinned?.version) out.set(fixture, pinned.version);
   }
   return out;
 }
