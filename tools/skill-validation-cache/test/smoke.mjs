@@ -269,6 +269,63 @@ async function emptyReportChecks(tmpRoot) {
   console.log('smoke: empty report refused = ok');
 }
 
+// Windows PowerShell 5.1 writes `>` and Out-File as UTF-16LE with a BOM.
+async function utf16ReportChecks(tmpRoot) {
+  const cacheDir = path.join(tmpRoot, 'utf16-cache');
+  const base = ['store', '--target', TARGET, '--skills', SKILLS, '--skill-pack', SKILL_PACK,
+    '--verdict', 'pass', '--cache', cacheDir];
+  const emptyFile = path.join(tmpRoot, 'utf16-empty.md');
+  await fs.writeFile(emptyFile, Buffer.from([0xff, 0xfe, 0x0d, 0x00, 0x0a, 0x00]));
+  const refused = run([...base, '--report', emptyFile]);
+  assert.equal(refused.status, 2, `an empty UTF-16 report must be refused (got ${refused.status})`);
+
+  const body = '# Skill Validation Report\r\n\r\nverdict: pass\r\n';
+  for (const [label, bytes] of [
+    ['utf16le', Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(body, 'utf16le')])],
+    ['utf16be', Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(body, 'utf16le').swap16()])],
+    ['utf8 bom', Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(body, 'utf8')])],
+  ]) {
+    const file = path.join(tmpRoot, `report-${label.replace(' ', '-')}.md`);
+    await fs.writeFile(file, bytes);
+    const stored = run([...base, '--report', file]);
+    assert.equal(stored.status, 0, `${label}: ${stored.stderr}`);
+    const hit = run(['lookup', '--target', TARGET, '--skills', SKILLS, '--skill-pack', SKILL_PACK, '--cache', cacheDir]);
+    assert.equal(JSON.parse(hit.stdout).entry.reportBody, body, `${label}: the report must be decoded, not stored as bytes`);
+  }
+  console.log('smoke: UTF-16 and BOM reports decoded, empty one refused = ok');
+}
+
+// The render gate stores with --expect-key: a pack that changed after it was
+// checked must not overwrite whatever its new key already holds.
+async function expectKeyChecks(tmpRoot) {
+  const cacheDir = path.join(tmpRoot, 'expect-key-cache');
+  const key = JSON.parse(run(['key', '--target', TARGET, '--skills', SKILLS, '--skill-pack', SKILL_PACK]).stdout).key;
+  const base = ['store', '--target', TARGET, '--skills', SKILLS, '--skill-pack', SKILL_PACK,
+    '--verdict', 'pass', '--cache', cacheDir];
+  const wrong = run([...base, '--expect-key', 'f'.repeat(64)], { input: 'report\n' });
+  assert.equal(wrong.status, 3, `a stale --expect-key must be refused (got ${wrong.status})`);
+  assert.match(wrong.stderr, /nothing was stored/);
+  assert.equal(run(['lookup', '--target', TARGET, '--skills', SKILLS, '--skill-pack', SKILL_PACK,
+    '--cache', cacheDir]).status, 1, 'a refused store must leave nothing cached');
+  const right = run([...base, '--expect-key', key], { input: 'report\n' });
+  assert.equal(right.status, 0, right.stderr);
+  console.log('smoke: store --expect-key refuses a stale key = ok');
+}
+
+// The render gate asks the CLI where the cache is and prints that directory
+// into every command it shows, so the two must agree.
+function cacheDirCommandChecks(tmpRoot) {
+  const env = { ...process.env };
+  for (const name of CACHE_ENV_VARS) delete env[name];
+  env.GRAPHCOMPOSE_SKILL_CACHE_DIR = path.join(tmpRoot, 'resolved-here');
+  const where = run(['cache-dir'], { env });
+  assert.equal(where.status, 0, where.stderr);
+  assert.equal(JSON.parse(where.stdout).cacheDir, path.join(tmpRoot, 'resolved-here'));
+  const explicit = run(['cache-dir', '--cache', path.join(tmpRoot, 'flag')], { env });
+  assert.equal(JSON.parse(explicit.stdout).cacheDir, path.join(tmpRoot, 'flag'));
+  console.log('smoke: cache-dir prints the resolved directory = ok');
+}
+
 async function writeEmpty(tmpRoot) {
   const file = path.join(tmpRoot, 'empty-report.md');
   await fs.writeFile(file, '\n');
@@ -350,6 +407,9 @@ async function main() {
     await cacheDirChecks(tmpRoot);
     await atomicStoreChecks(tmpRoot);
     await emptyReportChecks(tmpRoot);
+    await utf16ReportChecks(tmpRoot);
+    await expectKeyChecks(tmpRoot);
+    cacheDirCommandChecks(tmpRoot);
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }

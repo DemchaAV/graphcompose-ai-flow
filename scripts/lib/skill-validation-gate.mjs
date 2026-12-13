@@ -5,23 +5,26 @@
  * pipeline, and fails closed: every path that cannot establish a
  * `pass` verdict stops the render with exit status 4 — the symmetric
  * halt contract from skills/workflows/references/scope-routing.md
- * § "Downstream halt contract".
+ * § "Skill validation applies to every scope".
  *
  * 1. The inputs are checked first. The project must pin a valid
  *    `targetGraphComposeVersion`, name a `skillPack` that is a
  *    `skills/versions/graphcompose-<major>.<minor>` folder of this
  *    install on the same minor line, and the install must carry the
  *    cache CLI and a skill manifest that lists skills.
- * 2. The verdict cache (tools/skill-validation-cache) is consulted.
- *    On a HIT with verdict `pass`, the cached report is copied into the
+ * 2. The verdict cache (tools/skill-validation-cache) is consulted, in
+ *    the one directory the CLI resolves for this environment, which every
+ *    command the gate prints names with `--cache`. The key is computed
+ *    first, so a pack the CLI cannot hash halts as a pack error. On a HIT with verdict `pass`, the cached report is copied into the
  *    revision's skill-validation-report.md. A cached `halt` writes its
  *    report and stops the render; an unknown verdict, a malformed entry
  *    or a lookup that errors stops it too.
  * 3. On a clean MISS the pack is validated locally — every JSON file
  *    parses, and a bundle pack's routes name only symbols its API
  *    surfaces declare and constraints its claims assert. A pass is
- *    stored in the cache, then written to the revision; a failed store
- *    stops the render. With GRAPHCOMPOSE_STRICT_SKILL_GATE=1 a MISS
+ *    stored in the cache (only if the pack still hashes to the key that
+ *    was checked), then written to the revision; a failed store stops
+ *    the render. With GRAPHCOMPOSE_STRICT_SKILL_GATE=1 a MISS
  *    stops the render instead: only a verdict already in the cache is
  *    replayed. Cache entries do not record who stored them, so a pass an
  *    earlier non-strict render stored is replayed as well.
@@ -112,18 +115,48 @@ export function evaluateSkillValidationGate({ repoRoot, revisionDir, project, en
   const { skillPackRel, skillPackDir } = checkSkillPack(repoRoot, project, version);
   const skillIds = readSkillIdsFromManifest(repoRoot);
   const targetCoordinate = deriveTargetCoordinate(version);
-  const baseArgs = ["--target", targetCoordinate, "--skills", skillIds.join(","), "--skill-pack", skillPackDir];
   const runCli = (args, input) =>
     spawnSync(process.execPath, [cacheCli, ...args], { cwd: repoRoot, encoding: "utf8", env, input });
-  // A command the user can paste as printed: absolute paths, no PATH lookup.
-  const cliCommand = (args) => [`node "${cacheCli}"`, ...args].join(" ");
+
+  // One cache directory for every call below and for every command printed
+  // for the user: a pasted command resolves the directory from the paster's
+  // environment, which need not be the render's.
+  const where = runCli(["cache-dir"]);
+  const cacheDir = where.status === 0 ? safeParseJson(where.stdout)?.cacheDir : null;
+  if (typeof cacheDir !== "string" || !path.isAbsolute(cacheDir)) {
+    halt(`could not resolve the skill-validation cache directory (exit ${where.status ?? where.signal ?? "?"}): ${cliError(where)}`);
+  }
+  const baseArgs = [
+    "--target", targetCoordinate,
+    "--skills", skillIds.join(","),
+    "--skill-pack", skillPackDir,
+    "--cache", cacheDir,
+  ];
+  // A command the user can paste as printed: absolute paths, no PATH lookup,
+  // the render's cache directory.
+  const cliCommand = (args) => [`node "${cacheCli}"`, ...args, "--cache", `"${cacheDir}"`].join(" ");
   const removeHint = (key) => `Remove it with \`${cliCommand(["delete", "--key", key])}\`.`;
 
-  log(`lookup target=${targetCoordinate} skills=${skillIds.length} pack=${skillPackRel}`);
+  // The key first: a pack the CLI cannot hash is a pack error, not a cache one.
+  const keyResult = runCli(["key", ...baseArgs]);
+  const parsedKey = keyResult.status === 0 ? safeParseJson(keyResult.stdout) : null;
+  const key = parsedKey?.key;
+  if (typeof key !== "string" || !CACHE_KEY_PATTERN.test(key)) {
+    halt(`could not compute the cache key for ${skillPackRel} (exit ${keyResult.status}): ${cliError(keyResult)}`);
+  }
+  const fileCount = parsedKey.breakdown?.skillPackFileCount;
+  if (!Number.isInteger(fileCount) || fileCount <= 0) {
+    halt(`the skill pack ${skillPackRel} has no hashable files`);
+  }
+
+  log(`lookup target=${targetCoordinate} skills=${skillIds.length} pack=${skillPackRel} cache=${cacheDir}`);
   const lookup = runCli(["lookup", ...baseArgs]);
 
   if (lookup.status === 0) {
-    const { key, entry } = parseCacheHit(lookup.stdout, removeHint);
+    const { key: hitKey, entry } = parseCacheHit(lookup.stdout, removeHint);
+    if (hitKey !== key) {
+      halt(`cache lookup answered for ${hitKey}, not ${key}: the pack changed during the check`);
+    }
     if (entry.verdict === "halt") {
       writeReport(revisionDir, entry.reportBody, repoRoot);
       halt(`cached verdict blocks the render. reason: ${entry.reason || "<none>"}. See skill-fix-report.md.`);
@@ -135,17 +168,19 @@ export function evaluateSkillValidationGate({ repoRoot, revisionDir, project, en
     log(`HIT key=${key.slice(0, 12)} verdict=pass`);
     return { verdict: "pass", source: "cache", key };
   }
-  if (lookup.status !== 1) {
+  // Exit 1 is also how Node reports a CLI that failed to load; only the
+  // CLI's own MISS line makes it a clean miss.
+  if (lookup.status !== 1 || !/^cache MISS\b/.test(`${lookup.stderr ?? ""}`)) {
     halt(
-      `cache lookup failed (exit ${lookup.status ?? lookup.signal ?? "?"}): ${cliError(lookup)}. ` +
-        `A corrupt entry can be removed with \`${cliCommand(["delete", "--key", "<key>"])}\`.`,
+      `cache lookup failed (exit ${lookup.status ?? lookup.signal ?? "?"}) in ${cacheDir}: ${cliError(lookup)}. ` +
+        `If the entry for this key is corrupt: ${removeHint(key)}`,
     );
   }
 
   if (env?.[STRICT_ENV] === "1") {
     halt(
-      `cache MISS for ${targetCoordinate} with ${STRICT_ENV}=1 — only a verdict already in the cache ` +
-        "may be replayed. Store the Skill Validator's verdict for exactly this key with `" +
+      `cache MISS for ${targetCoordinate} in ${cacheDir} with ${STRICT_ENV}=1 — only a verdict already in ` +
+        "the cache may be replayed. Store the Skill Validator's verdict for exactly this key with `" +
         cliCommand([
           "store",
           "--target", targetCoordinate,
@@ -160,17 +195,6 @@ export function evaluateSkillValidationGate({ repoRoot, revisionDir, project, en
   }
 
   log("MISS — validating the skill pack locally");
-  const keyResult = runCli(["key", ...baseArgs]);
-  const parsedKey = keyResult.status === 0 ? safeParseJson(keyResult.stdout) : null;
-  const key = parsedKey?.key;
-  if (typeof key !== "string" || !CACHE_KEY_PATTERN.test(key)) {
-    halt(`could not compute the cache key (exit ${keyResult.status}): ${cliError(keyResult)}`);
-  }
-  const fileCount = parsedKey.breakdown?.skillPackFileCount;
-  if (!Number.isInteger(fileCount) || fileCount <= 0) {
-    halt(`the skill pack ${skillPackRel} has no hashable files`);
-  }
-
   let checks;
   try {
     checks = validateSkillPackLocally(skillPackDir, fileCount);
@@ -189,7 +213,12 @@ export function evaluateSkillValidationGate({ repoRoot, revisionDir, project, en
   });
 
   const store = runCli(
-    ["store", ...baseArgs, "--verdict", "pass", "--reason", "local skill-pack validation by the render gate"],
+    [
+      "store", ...baseArgs,
+      "--verdict", "pass",
+      "--reason", "local skill-pack validation by the render gate",
+      "--expect-key", key,
+    ],
     report,
   );
   const storedKey = store.status === 0 ? safeParseJson(store.stdout)?.key : null;
@@ -200,7 +229,7 @@ export function evaluateSkillValidationGate({ repoRoot, revisionDir, project, en
     // The pass landed under a key nothing validated; take it back out.
     let stuck = "";
     if (typeof storedKey === "string" && CACHE_KEY_PATTERN.test(storedKey)) {
-      const removed = runCli(["delete", "--key", storedKey]);
+      const removed = runCli(["delete", "--key", storedKey, "--cache", cacheDir]);
       if (removed.status !== 0) {
         stuck = ` The unvalidated pass under ${storedKey} could not be removed (${cliError(removed)}). ${removeHint(storedKey)}`;
       }
@@ -296,7 +325,7 @@ function parseCacheHit(stdout, removeHint) {
     halt("cache lookup exited 0 without a valid key");
   }
   if (!entry || typeof entry !== "object") halt(`cached entry ${key} is not an object. ${removeHint(key)}`);
-  if (typeof entry.reportBody !== "string" || entry.reportBody.trim() === "") {
+  if (typeof entry.reportBody !== "string" || entry.reportBody.replace(/^\uFEFF/, "").trim() === "") {
     halt(`cached entry ${key} has no reportBody. ${removeHint(key)}`);
   }
   return { key, entry };

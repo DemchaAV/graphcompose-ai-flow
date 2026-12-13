@@ -155,9 +155,15 @@ function install(label, { packs = [], fixtures = false } = {}) {
 /**
  * Replace the cache CLI with a script that answers each subcommand as told,
  * appending every argv it was called with to `<root>/cli-calls.log`.
+ * `cache-dir` and `key` answer as the real CLI would unless told otherwise.
  */
-function fakeCli(root, answers) {
+function fakeCli(root, given) {
   const log = path.join(root, "cli-calls.log");
+  const answers = {
+    "cache-dir": { status: 0, stdout: JSON.stringify({ cacheDir: path.join(root, "fake-cache") }) },
+    key: { status: 0, stdout: JSON.stringify({ key: KEY, breakdown: { skillPackFileCount: 31 } }) },
+    ...given,
+  };
   const body =
     "const answers = " + JSON.stringify(answers) + ";\n" +
     "require('node:fs').appendFileSync(" + JSON.stringify(log) + ", JSON.stringify(process.argv.slice(2)) + '\\n');\n" +
@@ -207,7 +213,42 @@ function cachedFiles(ctx) {
 }
 
 const KEY = "a".repeat(64);
-const REMOVE_KEY = new RegExp(`${KEY}\\b.*Remove it with \`node ".*skill-validation-cache\\.mjs" delete --key ${KEY}\``);
+
+/** The first `node "…"` command in a halt message, as argv without `node`. */
+function printedCommand(message) {
+  const command = /`(node "[^`]+)`/.exec(message)?.[1];
+  assert.ok(command, `no command in: ${message}`);
+  const argv = command.match(/"[^"]*"|\S+/g).map((token) => token.replace(/^"(.*)"$/, "$1"));
+  assert.equal(argv[0], "node");
+  return argv.slice(1);
+}
+
+/** The halt message of `fn`, which must halt. */
+function haltMessage(fn) {
+  try {
+    fn();
+  } catch (err) {
+    assert.ok(err instanceof SkillGateHalt, err.stack);
+    return err.message;
+  }
+  assert.fail("expected a halt");
+}
+
+/**
+ * Run a printed command the way someone pastes it: from another directory,
+ * in an environment that says nothing about where the cache is.
+ */
+function paste(argv, cwd) {
+  const env = { ...process.env };
+  for (const name of ["GRAPHCOMPOSE_SKILL_CACHE_DIR", "GRAPHCOMPOSE_CACHE_DIR", "PLUGIN_DATA", "CLAUDE_PLUGIN_DATA"]) {
+    delete env[name];
+  }
+  // A home of its own, so a command that ignored the printed --cache would
+  // land somewhere this test can see is wrong instead of in the real cache.
+  env.HOME = env.USERPROFILE = path.join(cwd, "home");
+  return spawnSync(process.execPath, argv, { cwd, encoding: "utf8", env });
+}
+const REMOVE_KEY = new RegExp(`${KEY}\\b.*Remove it with \`node ".*skill-validation-cache\\.mjs" delete --key ${KEY} --cache ".*fake-cache"\``);
 
 test("a clean MISS on a flat 1.7 pack validates locally, stores, then HITs", () => {
   const ctx = install("flat", { packs: ["1.7"], fixtures: true });
@@ -433,35 +474,23 @@ test("GRAPHCOMPOSE_STRICT_SKILL_GATE=1 refuses a clean MISS but replays a stored
 test("the strict-mode halt prints a store command that runs as printed and unblocks the key", () => {
   const ctx = install("strict-remedy", { packs: ["2.2"] });
   const proj = project("2.2.0", "graphcompose-2.2");
-  let message = "";
-  try {
-    gate(ctx, proj, { [STRICT_ENV]: "1" });
-  } catch (err) {
-    message = err.message;
-  }
-  const command = /`(node "[^`]+)`/.exec(message)?.[1];
-  assert.ok(command, `no command in: ${message}`);
-  const argv = command.match(/"[^"]*"|\S+/g).map((token) => token.replace(/^"(.*)"$/, "$1"));
-  assert.equal(argv[0], "node");
-  assert.ok(argv.includes(STRICT_REPORT_PLACEHOLDER), command);
+  const message = haltMessage(() => gate(ctx, proj, { [STRICT_ENV]: "1" }));
+  assert.ok(message.includes(ctx.cache), "the halt names the cache it looked in");
+  const argv = printedCommand(message);
+  assert.ok(argv.includes(STRICT_REPORT_PLACEHOLDER), argv.join(" "));
 
-  // From somewhere that is not the install, the way someone pastes it.
   const elsewhere = tempDir("strict-remedy-cwd");
-  const runAs = (report) =>
-    spawnSync(process.execPath, argv.slice(1).map((a) => (a === STRICT_REPORT_PLACEHOLDER ? report : a)), {
-      cwd: elsewhere,
-      encoding: "utf8",
-      env: ctx.env,
-    });
+  const withReport = (report) => argv.map((a) => (a === STRICT_REPORT_PLACEHOLDER ? report : a));
   const empty = path.join(elsewhere, "empty.md");
   fs.writeFileSync(empty, "");
-  assert.equal(runAs(empty).status, 2, "an empty report must be refused, not cached");
+  assert.equal(paste(withReport(empty), elsewhere).status, 2, "an empty report must be refused, not cached");
   assert.deepEqual(cachedFiles(ctx), []);
 
   const report = path.join(elsewhere, "validator-report.md");
   fs.writeFileSync(report, "# Skill Validation Report\n\nverdict: pass\n");
-  const stored = runAs(report);
+  const stored = paste(withReport(report), elsewhere);
   assert.equal(stored.status, 0, stored.stderr);
+  assert.ok(!fs.existsSync(path.join(elsewhere, "home")), "the pasted store must use the render's cache");
   const replay = gate(ctx, proj, { [STRICT_ENV]: "1" });
   assert.equal(replay.source, "cache");
   assert.equal(replay.key, JSON.parse(stored.stdout).key);
@@ -473,6 +502,8 @@ test("every lookup answer other than a well-formed pass or a clean MISS halts", 
   const cases = [
     ["lookup error", { status: 3, stderr: "SyntaxError: Unexpected token" }, /cache lookup failed \(exit 3\).*Unexpected token/],
     ["usage error", { status: 2 }, /cache lookup failed \(exit 2\)/],
+    ["exit 1 without a MISS line", { status: 1, stderr: "Error [ERR_MODULE_NOT_FOUND]: Cannot find module" }, /cache lookup failed \(exit 1\).*ERR_MODULE_NOT_FOUND/],
+    ["hit for another key", { status: 0, stdout: JSON.stringify({ key: "c".repeat(64), entry: { verdict: "pass", reportBody: "r" } }) }, /answered for c{64}, not a{64}/],
     ["not JSON", { status: 0, stdout: "HIT" }, /without a valid key/],
     ["bad key", { status: 0, stdout: JSON.stringify({ key: "../x", entry: { verdict: "pass", reportBody: "r" } }) }, /without a valid key/],
     ["no entry", { status: 0, stdout: JSON.stringify({ key: KEY }) }, /is not an object/],
@@ -486,7 +517,7 @@ test("every lookup answer other than a well-formed pass or a clean MISS halts", 
     fakeCli(ctx.root, { lookup });
     assertHalts(() => gate(ctx, project("2.2.0", "graphcompose-2.2")), pattern, label);
     assert.ok(!fs.existsSync(reportPath(ctx)), `${label}: no report may be written`);
-    if (lookup.status === 0 && !/without a valid key/.test(pattern.source)) {
+    if (lookup.status === 0 && !/without a valid key|answered for/.test(pattern.source)) {
       // A HIT is final, so a bad entry blocks its key until it is deleted:
       // the halt names the whole key and the command that deletes it.
       assertHalts(() => gate(ctx, project("2.2.0", "graphcompose-2.2")), REMOVE_KEY, `${label}: remedy`);
@@ -508,7 +539,7 @@ test("a failed key or store on a MISS halts and leaves no report", () => {
   const miss = { status: 1, stderr: "cache MISS" };
   const keyOk = { status: 0, stdout: JSON.stringify({ key: KEY, breakdown: { skillPackFileCount: 31 } }) };
   const cases = [
-    ["key error", { lookup: miss, key: { status: 3, stderr: "boom" } }, /could not compute the cache key \(exit 3\)/],
+    ["key error", { lookup: miss, key: { status: 3, stderr: "boom" } }, /could not compute the cache key for .* \(exit 3\)/],
     ["key not hex", { lookup: miss, key: { status: 0, stdout: JSON.stringify({ key: "xyz" }) } }, /could not compute the cache key/],
     ["no files", { lookup: miss, key: { status: 0, stdout: JSON.stringify({ key: KEY, breakdown: { skillPackFileCount: 0 } }) } }, /no hashable files/],
     ["store error", { lookup: miss, key: keyOk, store: { status: 3, stderr: "EACCES: permission denied" } }, /storing the verdict failed \(exit 3\).*EACCES/],
@@ -521,7 +552,7 @@ test("a failed key or store on a MISS halts and leaves no report", () => {
         store: { status: 0, stdout: JSON.stringify({ key: "b".repeat(64) }) },
         delete: { status: 3, stderr: "EPERM: operation not permitted" },
       },
-      new RegExp(`the pack changed during the check\\. The unvalidated pass under ${"b".repeat(64)} could not be removed \\(EPERM.*delete --key ${"b".repeat(64)}\``),
+      new RegExp(`the pack changed during the check\\. The unvalidated pass under ${"b".repeat(64)} could not be removed \\(EPERM.*delete --key ${"b".repeat(64)} --cache ".*fake-cache"\``),
     ],
   ];
   for (const [label, answers, pattern] of cases) {
@@ -530,8 +561,13 @@ test("a failed key or store on a MISS halts and leaves no report", () => {
     assertHalts(() => gate(ctx, project("2.2.0", "graphcompose-2.2")), pattern, label);
     assert.ok(!fs.existsSync(reportPath(ctx)), `${label}: no report may be written`);
     const deletes = cliCalls(ctx.root).filter((argv) => argv[0] === "delete");
+    for (const argv of cliCalls(ctx.root).filter((call) => call[0] === "store")) {
+      // The CLI refuses to write unless the pack still hashes to what was checked.
+      assert.equal(argv[argv.indexOf("--expect-key") + 1], KEY, `${label}: store must pass --expect-key`);
+    }
     if (label.startsWith("store other key")) {
-      assert.deepEqual(deletes, [["delete", "--key", "b".repeat(64)]], "the pass stored under the wrong key is taken back out");
+      assert.deepEqual(deletes.map((argv) => argv.slice(0, 3)), [["delete", "--key", "b".repeat(64)]], "the pass stored under the wrong key is taken back out");
+      assert.deepEqual(deletes[0].slice(3), ["--cache", path.join(ctx.root, "fake-cache")], "in the cache the render used");
     } else {
       assert.deepEqual(deletes, []);
     }
@@ -542,10 +578,28 @@ test("a corrupt cached entry halts instead of being treated as a MISS", () => {
   const ctx = install("corrupt-entry", { packs: ["2.2"] });
   const { key } = gate(ctx, project("2.2.0", "graphcompose-2.2"));
   fs.writeFileSync(path.join(ctx.cache, `${key}.json`), "{ truncated");
-  assertHalts(
-    () => gate(ctx, project("2.2.0", "graphcompose-2.2")),
-    new RegExp(`cache lookup failed \\(exit 3\\).*cache entry ${key} is unreadable.*delete --key ${key}`),
-  );
+  const message = haltMessage(() => gate(ctx, project("2.2.0", "graphcompose-2.2")));
+  assert.match(message, new RegExp(`cache lookup failed \\(exit 3\\).*cache entry ${key} is unreadable`));
+
+  // The printed delete, pasted elsewhere, removes that entry and nothing else.
+  const elsewhere = tempDir("corrupt-entry-cwd");
+  const argv = printedCommand(message);
+  assert.deepEqual(argv.slice(1, 4), ["delete", "--key", key]);
+  const removed = paste(argv, elsewhere);
+  assert.equal(removed.status, 0, removed.stderr);
+  assert.ok(!fs.existsSync(path.join(ctx.cache, `${key}.json`)));
+  assert.equal(gate(ctx, project("2.2.0", "graphcompose-2.2")).source, "fresh");
+});
+
+test("a pack the CLI cannot hash halts as a pack error, not a corrupt entry", () => {
+  const ctx = install("unhashable", { packs: ["2.2"] });
+  const pack = packFile(ctx, "2.2");
+  fs.rmSync(pack, { recursive: true });
+  fs.mkdirSync(pack);
+  fs.writeFileSync(path.join(pack, "notes.txt"), "nothing the key covers");
+  const message = haltMessage(() => gate(ctx, project("2.2.0", "graphcompose-2.2")));
+  assert.match(message, /could not compute the cache key for skills\/versions\/graphcompose-2\.2 \(exit 3\)/);
+  assert.doesNotMatch(message, /corrupt/);
 });
 
 test("the render entry point exits 4 with the reason on stderr", () => {

@@ -9,11 +9,14 @@
  *     On hit: prints the cached JSON entry to stdout.
  *
  *   store --target <coord> --skills <id,id,...> --skill-pack <dir>
- *         --verdict <pass|halt> [--reason <text>] [--report <path>] [--cache <dir>]
+ *         --verdict <pass|halt> [--reason <text>] [--report <path>]
+ *         [--expect-key <hex>] [--cache <dir>]
  *     Writes the verdict to cache. The report body is read from the
  *     given file path, or from piped stdin if --report is omitted (a
  *     terminal stdin needs --report). An empty report is a usage error:
- *     the render gate refuses a cached entry with no report body.
+ *     the render gate refuses a cached entry with no report body. UTF-8
+ *     and BOM-marked UTF-16 reports are accepted. With --expect-key,
+ *     nothing is written unless the pack still hashes to that key.
  *
  *   key --target <coord> --skills <id,id,...> --skill-pack <dir>
  *     Prints the cache key the other subcommands would compute.
@@ -23,6 +26,10 @@
  *
  *   delete --key <hex> [--cache <dir>]
  *     Deletes a cache entry by key.
+ *
+ *   cache-dir [--cache <dir>]
+ *     Prints {"cacheDir": "<absolute dir>"}: the directory the other
+ *     subcommands would use in this environment.
  *
  * Default cache dir: outside the install tree, so a read-only or
  * replaced plugin install never holds verdicts. `--cache <dir>` wins;
@@ -88,9 +95,21 @@ function parseSkillList(raw) {
 }
 
 async function readStdin() {
-  let data = '';
-  for await (const chunk of process.stdin) data += chunk;
-  return data;
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks);
+}
+
+/**
+ * Report bytes as text. Windows PowerShell 5.1 writes `>` and `Out-File` as
+ * UTF-16LE with a BOM; read as UTF-8 that is mojibake no emptiness check
+ * sees through, so a BOM decides the encoding.
+ */
+function decodeReport(bytes) {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return bytes.subarray(2).toString('utf16le');
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return Buffer.from(bytes.subarray(2)).swap16().toString('utf16le');
+  const text = bytes.toString('utf8');
+  return text.startsWith('\uFEFF') ? text.slice(1) : text;
 }
 
 async function cmdKey(opts) {
@@ -144,9 +163,10 @@ async function cmdStore(opts) {
     console.error('error: --report <path> is required when stdin is a terminal');
     process.exit(2);
   }
-  const reportBody = opts.report !== undefined
-    ? await fs.readFile(path.resolve(requireOpt(opts, 'report')), 'utf8')
-    : await readStdin();
+  const expectKey = opts['expect-key'] !== undefined ? requireOpt(opts, 'expect-key') : null;
+  const reportBody = decodeReport(opts.report !== undefined
+    ? await fs.readFile(path.resolve(requireOpt(opts, 'report')))
+    : await readStdin());
   // The render gate halts on an entry without a report body, and a HIT is
   // final, so an empty store would block that key until it is deleted.
   if (reportBody.trim() === '') {
@@ -159,6 +179,12 @@ async function cmdStore(opts) {
     coveredSkills: skills,
     skillPackDir,
   });
+  if (expectKey !== null && expectKey !== key) {
+    // The pack changed after the caller checked it: whatever is cached under
+    // the new key (a stored halt, say) must not be overwritten by a verdict
+    // nobody reached for that content.
+    throw new Error(`the pack now hashes to ${key}, not ${expectKey}; nothing was stored`);
+  }
 
   const entry = {
     verdict,
@@ -181,6 +207,10 @@ async function cmdList(opts) {
     process.stdout.write(JSON.stringify(e) + '\n');
   }
   process.stderr.write(`${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}\n`);
+}
+
+async function cmdCacheDir(opts) {
+  process.stdout.write(JSON.stringify({ cacheDir: cacheDirFrom(opts) }) + '\n');
 }
 
 async function cmdDelete(opts) {
@@ -209,8 +239,11 @@ async function main() {
     case 'delete':
       await cmdDelete(opts);
       break;
+    case 'cache-dir':
+      await cmdCacheDir(opts);
+      break;
     default:
-      console.error('usage: skill-validation-cache <key|lookup|store|list|delete> [options]');
+      console.error('usage: skill-validation-cache <key|lookup|store|list|delete|cache-dir> [options]');
       console.error('       run with no subcommand to see this help');
       process.exit(2);
   }

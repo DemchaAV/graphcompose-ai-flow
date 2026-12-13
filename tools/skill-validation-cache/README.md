@@ -84,7 +84,15 @@ skill-validation-cache list
 
 # 5. Delete one entry by key
 skill-validation-cache delete --key 93a6eb13e888...
+
+# 6. Print the cache directory this environment resolves to
+skill-validation-cache cache-dir
 ```
+
+`store` takes the report from `--report <file>` or a piped stdin; a
+UTF-16 file with a BOM (what Windows PowerShell 5.1 writes) is decoded,
+and an empty report is refused (exit 2). `--expect-key <hex>` makes it
+write nothing unless the pack still hashes to that key.
 
 Default cache directory: outside the install tree, so a read-only or
 replaced plugin install never holds verdicts. The first that is set
@@ -103,7 +111,8 @@ render gate is the harness install.
 Keys are the 64-hex sha256 above and nothing else: `lookup`, `store`
 and `delete` refuse any other key, so `delete --key ../x` cannot reach
 outside the cache. A store writes a uniquely named temp file and
-renames it over the entry, removing the temp file if anything fails.
+renames it over the entry (replacing one already stored under that
+key), removing the temp file if anything fails.
 
 Exit codes: 0 ok (`lookup`: hit), 1 `lookup` miss, 2 usage error,
 3 any other error (unreadable pack, invalid key, corrupt entry, I/O).
@@ -121,12 +130,20 @@ whose report says what it rests on, and goes on. With
 `GRAPHCOMPOSE_STRICT_SKILL_GATE=1` a miss stops the render instead;
 a verdict already in the cache is still replayed (entries do not record
 who stored them, so that includes a pass a non-strict render stored).
-The halt prints the exact `store` command for the missing key, with
-absolute paths and every skill id from `skills/skill-manifest.json`;
-only the report file is left to fill in. A halt on a bad cached entry
-prints the full key and the `delete` command that removes it.
-Keys from before the recursive walk do not match any more, so entries
-stored by an older version are simply not found.
+The gate asks the CLI for the cache directory once (`cache-dir`), uses
+it for every call, and names it in its halts. The strict-mode halt
+prints the exact `store` command for the missing key, with absolute
+paths, that `--cache` and every skill id from
+`skills/skill-manifest.json`; only the report file is left to fill in.
+A halt on a bad cached entry prints the full key and the `delete`
+command, with the same `--cache`, that removes it.
+
+The recursive walk changed the key of every pack with a subfolder or a
+`.json` file. A flat pack (`graphcompose-1.6`, `graphcompose-1.7`)
+hashes as before, so an entry an older version stored for it matches
+again. Older versions kept their cache in
+`tools/skill-validation-cache/.cache`, which is no longer read by
+default; delete that folder rather than pointing `--cache` at it.
 
 ## Skill Validator integration
 
@@ -151,9 +168,9 @@ from a fresh run.
 
 ## Cache invalidation
 
-The cache is purely additive. Entries are never silently overwritten
-on store — same key + same payload = same entry. A real
-invalidation surface is:
+The cache is additive: a key names one pack content, so storing under a
+key that already has an entry replaces a verdict for the same content.
+A real invalidation surface is:
 
 - **Skill pack version bump.** Any byte change in a `.md` or `.json`
   file under `skills/versions/<name>/` produces a new key.
