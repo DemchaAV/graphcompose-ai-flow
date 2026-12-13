@@ -1236,11 +1236,16 @@ export function computeIterationStatus({ projectDir, config, revisionId = null, 
  *                                  starts a new loop (the chain stops at an
  *                                  APPROVED ancestor), so the verdict and the
  *                                  spending of the loop that ended in the
- *                                  approval do not bind it
+ *                                  approval do not bind it. Only the
+ *                                  revision the status is about counts
+ *                                  (`chain`'s last entry is that revision)
  *   3. verdict BLOCKED             refused, `BLOCKED`
  *   4. verdict CONVERGENCE_LIMIT_REACHED
  *                                  refused, whatever count is left: the
- *                                  same-cause bound reaches it early
+ *                                  same-cause bound reaches it early. Today
+ *                                  only that bound and the iteration limit
+ *                                  reach it; any other source still refuses,
+ *                                  with its failure category as the why
  *   5. `remaining.iterations > 0`  open
  *   6. an extension granted on this status
  *                                  open — the pass the extension is for. A
@@ -1268,6 +1273,9 @@ export function computeIterationStatus({ projectDir, config, revisionId = null, 
  *   than on the base budget; `why` is one line naming the bound, for the
  *   refusal message, and null when the pass opens
  */
+/** Focus ids computeIterationStatus puts in place of a named mismatch. */
+const SYNTHETIC_FOCUS = Object.freeze(["unmeasured-render", "edited-after-review"]);
+
 export function canOpenNextPass(budget) {
   const refuse = (refusal, why) => ({ open: false, refusal, extension: false, why });
   const left = budget?.remaining?.iterations;
@@ -1289,7 +1297,11 @@ export function canOpenNextPass(budget) {
     return refuse("BLOCKED", `failure category ${budget.failureCategory ?? "(none recorded)"}`);
   }
   if (budget.verdict === "CONVERGENCE_LIMIT_REACHED") {
-    const cause = budget.rootCause ?? budget.largestMismatch;
+    // `largestMismatch` is replaced by a synthetic focus while the latest
+    // render is unmeasured or edited after review; the cause the bound counted
+    // is then the latest review's own mismatch.
+    const synthetic = SYNTHETIC_FOCUS.includes(budget.largestMismatch);
+    const cause = budget.rootCause ?? (synthetic ? budget.chain?.at?.(-1)?.mismatch : budget.largestMismatch);
     if (budget.failureCategory === "VISUAL_MISMATCH" && budget.remaining.sameMismatch === 0 && cause) {
       return refuse(
         "CONVERGENCE_LIMIT_REACHED",

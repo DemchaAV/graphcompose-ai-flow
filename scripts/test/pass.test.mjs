@@ -338,6 +338,7 @@ test("a converging loop at the ceiling opens the pass its extension granted", ()
   const { status, output } = runPass(s.root, ["--open", "close the next blocker"]);
   assert.equal(status, 0, output);
   assert.equal(countRevisions(s.project), before + 1, "the granted pass was not opened");
+  assert.match(output, /extension 1 of \d+ — past the iteration limit/, "the screen does not say the pass runs on an extension");
 });
 
 test("a loop whose extensions are spent is refused at the ceiling, and creates nothing", () => {
@@ -415,16 +416,29 @@ test("a BLOCKED loop still takes a pass the user asked for", () => {
 });
 
 test("a budget that cannot be read opens nothing, and shows why", () => {
-  // iterate-status cannot answer for a revision that is not there; the pass is
+  // The parent exists — the revision manager would branch from it — but its
+  // ancestry loops, so iterate-status cannot count the budget. The pass is
   // refused on that, rather than opened on a bound nobody checked.
-  const s = withIterations("no-status", 2);
+  const s = withIterations("no-status", 3);
+  const second = path.join(s.project, "revisions", "revision-002", "revision.json");
+  writeJson(second, { ...JSON.parse(fs.readFileSync(second, "utf8")), parentRevisionId: "revision-003" });
+  const before = countRevisions(s.project);
+  const { status, output } = runPass(s.root, ["--open", "one more"]);
+
+  assert.equal(status, 1, output);
+  assert.match(output, /chain loops at/, "the refusal does not lead with what iterate-status said");
+  assert.match(output, /could not answer for revision-003/);
+  assert.match(output, /no revision was opened/);
+  assert.equal(countRevisions(s.project), before, "a revision was created for a refused pass");
+});
+
+test("a --revision that does not exist is refused with iterate-status's own words", () => {
+  const s = withIterations("no-revision", 2);
   const before = countRevisions(s.project);
   const { status, output } = runPass(s.root, ["--open", "branch from nowhere", "--revision", "revision-099"]);
 
   assert.equal(status, 1, output);
-  assert.match(output, /revision revision-099 not found/, "the refusal does not lead with what iterate-status said");
-  assert.match(output, /could not answer for revision-099/);
-  assert.match(output, /no revision was opened/);
+  assert.match(output, /revision revision-099 not found/);
   assert.equal(countRevisions(s.project), before, "a revision was created for a refused pass");
 });
 

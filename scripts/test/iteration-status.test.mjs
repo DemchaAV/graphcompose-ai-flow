@@ -2091,6 +2091,28 @@ test("an extension with no grant left does not open, whatever else the status sa
     "remaining grants alone are not an extension: the loop has to earn one");
 });
 
+test("the same-cause refusal names the counted cause, not a synthetic focus", () => {
+  // An unmeasured or edited-after-review latest revision puts a synthetic id
+  // in largestMismatch; the cause the bound counted is the review's mismatch.
+  const budget = {
+    verdict: "CONVERGENCE_LIMIT_REACHED",
+    failureCategory: "VISUAL_MISMATCH",
+    revision: "revision-003",
+    largestMismatch: "unmeasured-render",
+    rootCause: null,
+    sameMismatchAttempts: 3,
+    agentIterations: 3,
+    limits: { maxIterations: 8, maxIterationGrants: 3, maxSameMismatchAttempts: 3 },
+    remaining: { iterations: 5, iterationGrants: 3, sameMismatch: 0 },
+    chain: [{ id: "revision-003", status: "DRAFT", mismatch: "header-height" }],
+  };
+  const decision = canOpenNextPass(budget);
+  assert.equal(decision.refusal, "CONVERGENCE_LIMIT_REACHED");
+  assert.match(decision.why, /"header-height" has survived 3\/3/);
+  assert.doesNotMatch(decision.why, /unmeasured-render/);
+  assert.match(canOpenNextPass({ ...budget, largestMismatch: "edited-after-review" }).why, /"header-height"/);
+});
+
 test("a status that cannot be read refuses rather than letting the pass through", () => {
   for (const budget of [null, undefined, "REVISE", {}, { verdict: "REVISE" }, { verdict: "REVISE", remaining: { iterations: "3" } }]) {
     const decision = canOpenNextPass(budget);

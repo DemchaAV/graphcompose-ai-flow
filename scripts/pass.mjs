@@ -170,6 +170,8 @@ if (args.open) {
   // stopped with iterations to spare, opened another pass anyway. The count
   // still binds when the verdict reads READY: a real run ended at 10 agent
   // passes against a limit of 8 with verdict READY and failureCategory null.
+  /** The extension this pass opens on, when it opens on one. */
+  let extension = null;
   if (parentId && !args.report) {
     const asked = run(["scripts", "iterate-status.mjs"], [args.project, "--root", workspace.root, "--json", "--revision", parentId]);
     const decision = canOpenNextPass(asked.parsed);
@@ -197,6 +199,10 @@ if (args.open) {
           `       node scripts/iterate-status.mjs ${args.project}${args.revision ? ` --revision ${parentId}` : ""} explains the budget in full.\n`,
       );
       process.exit(blocked ? 3 : 4);
+    }
+    if (decision.extension) {
+      const g = asked.parsed.grantedExtension;
+      extension = { used: g.used ?? null, of: g.of ?? null };
     }
   }
 
@@ -235,6 +241,7 @@ if (args.open) {
     evidence,
     tried: status?.attempts ?? [],
     budget: status ? budgetOf(status) : null,
+    extension,
     limitations: status?.limitations ?? null,
     sources,
     next: `edit the one owning property in ${sources.length ? sources.join(", ") : "the template"}, then: node scripts/pass.mjs --project ${args.project}`,
@@ -255,6 +262,12 @@ if (args.open) {
     printEvidence(evidence);
     printTried(status);
     if (status) console.log(`  budget    ${budgetLine(status)}`);
+    if (extension) {
+      console.log(
+        `  extension ${extension.used} of ${extension.of} — past the iteration limit; this pass must close ` +
+          "another blocking mismatch, or the loop stops",
+      );
+    }
     printLimitations(status);
     console.log(`\n  next: ${report.next}\n`);
   }
