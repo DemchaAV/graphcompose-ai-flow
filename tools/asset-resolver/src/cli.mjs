@@ -336,9 +336,9 @@ async function inspectContainedFile(candidatePath, baseDir, label) {
   try {
     linkStat = await fs.lstat(candidatePath);
   } catch (err) {
-    // A provenance-like path ("reference.png/crop", an over-long segment) is
-    // simply not a file here, on every platform.
-    if (err?.code === "ENOENT" || err?.code === "ENOTDIR" || err?.code === "ENAMETOOLONG") return null;
+    // A provenance-like path ("reference.png/crop", an over-long segment, a
+    // path through a link loop) is simply not a file here, on every platform.
+    if (["ENOENT", "ENOTDIR", "ENAMETOOLONG", "ELOOP"].includes(err?.code)) return null;
     throw err;
   }
 
@@ -346,8 +346,9 @@ async function inspectContainedFile(candidatePath, baseDir, label) {
   try {
     resolvedRealPath = await assertRealPathInsideDir(candidatePath, baseDir, label);
   } catch (err) {
-    // A dangling link points at nothing: missing, like any other absent file.
-    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return null;
+    // A dangling link, or a loop of links, points at nothing: missing, like
+    // any other absent file.
+    if (["ENOENT", "ENOTDIR", "ELOOP"].includes(err?.code)) return null;
     if (linkStat.isSymbolicLink()) {
       throw new Error(`${label} "${candidatePath}" is a symlink escaping "${path.resolve(baseDir)}"`, { cause: err });
     }
@@ -438,16 +439,15 @@ export async function resolveImages(imageRequests, revisionDir, imagesDir, log) 
       continue;
     }
 
-    // Copy only a file of the destination's type: PNG bytes never land in a
-    // .svg. A destination without an extension takes the source's.
+    // Copy only an image of the destination's type: PNG bytes never land in a
+    // .svg, and a .pdf or an extensionless file is never staged at all. A
+    // destination without an extension takes the source's.
     const destExt = hasExtension ? normalizedImageType(fileName) : null;
     let staged = null;
     for (const relPath of plan.candidates) {
       const sourceExt = normalizedImageType(relPath);
-      if (destExt !== null && sourceExt !== destExt) continue;
-      const stagedName = destExt === null && imageExtension(relPath) !== null
-        ? `${fileName}.${imageExtension(relPath)}`
-        : fileName;
+      if (sourceExt === null || (destExt !== null && sourceExt !== destExt)) continue;
+      const stagedName = destExt === null ? `${fileName}.${imageExtension(relPath)}` : fileName;
       for (const rootDir of searchRoots) {
         const candidatePath = assertPathInsideDir(
           path.resolve(rootDir, relPath),

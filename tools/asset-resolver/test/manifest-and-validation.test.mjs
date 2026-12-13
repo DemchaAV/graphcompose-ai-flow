@@ -1076,17 +1076,24 @@ test("images[] names: dotted tokens, stem collisions, and provenance that is not
     assert.deepEqual(results.map((r) => r.status), ["ok", "manual_drop_required", "manual_drop_required"]);
     assert.match(logs[0], /image "header\.portrait": ok -> assets\/images\/header\.portrait\.png/);
 
-    // Only a file of the destination's type is copied; jpg and jpeg are one type.
+    // Only an image of the destination's type is copied; jpg and jpeg are one
+    // type, and a destination without an extension never takes a non-image.
     fs.mkdirSync(path.join(revisionDir, "reference"), { recursive: true });
     fs.mkdirSync(path.join(revisionDir, "raw"), { recursive: true });
     fs.writeFileSync(path.join(revisionDir, "reference", "logo-crop.png"), Buffer.from("PNG-BYTES"));
     fs.writeFileSync(path.join(revisionDir, "raw", "mark.svg"), Buffer.from("<svg/>"));
     fs.writeFileSync(path.join(revisionDir, "raw", "pic.jpeg"), Buffer.from("JPEG-BYTES"));
+    fs.writeFileSync(path.join(revisionDir, "raw", "brochure.pdf"), Buffer.from("%PDF-1.7"));
+    fs.writeFileSync(path.join(revisionDir, "raw", "seal"), Buffer.from("NO-EXTENSION"));
     // A dangling junction: a link that points at nothing is a missing file.
     const goneDir = path.join(root, "gone");
     fs.mkdirSync(goneDir);
-    fs.symlinkSync(goneDir, path.join(revisionDir, "raw", "dangling"), process.platform === "win32" ? "junction" : "dir");
+    fs.symlinkSync(goneDir, path.join(revisionDir, "raw", "dangling.png"), process.platform === "win32" ? "junction" : "dir");
     fs.rmSync(goneDir, { recursive: true });
+    // Two links that point at each other, inside the revision: missing too.
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    fs.symlinkSync(path.join(revisionDir, "raw", "loop-b.png"), path.join(revisionDir, "raw", "loop-a.png"), linkType);
+    fs.symlinkSync(path.join(revisionDir, "raw", "loop-a.png"), path.join(revisionDir, "raw", "loop-b.png"), linkType);
     // A directory sitting at the destination name, and a case-only clash
     // for an entry with no extension.
     fs.mkdirSync(path.join(imagesDir, "folder.png"));
@@ -1096,7 +1103,10 @@ test("images[] names: dotted tokens, stem collisions, and provenance that is not
         { id: "logo", file: "assets/images/logo.svg", source: "reference/logo-crop.png" },
         { id: "mark", file: "assets/images/mark.svg", path: "raw/mark.svg", source: "reference/logo-crop.png" },
         { id: "pic", file: "assets/images/pic.jpg", path: "raw/pic.jpeg" },
-        { id: "dangle", source: "raw/dangling" },
+        { id: "dangle", source: "raw/dangling.png" },
+        { id: "loop", source: "raw/loop-a.png" },
+        { token: "brochure", path: "raw/brochure.pdf" },
+        { id: "seal", path: "raw/seal" },
         { id: "folder", file: "assets/images/folder.png" },
         { id: "stamp" },
       ],
@@ -1110,13 +1120,19 @@ test("images[] names: dotted tokens, stem collisions, and provenance that is not
         "logo:manual_drop_required:assets/images/logo.svg",
         "mark:staged:assets/images/mark.svg",
         "pic:staged:assets/images/pic.jpg",
-        "dangle:manual_drop_required:assets/images/dangle.{png,jpg,jpeg,svg,webp}",
+        "dangle:manual_drop_required:assets/images/dangle.png",
+        "loop:manual_drop_required:assets/images/loop.png",
+        "brochure:manual_drop_required:assets/images/brochure.{png,jpg,jpeg,svg,webp}",
+        "seal:manual_drop_required:assets/images/seal.{png,jpg,jpeg,svg,webp}",
         "folder:manual_drop_required:assets/images/folder.png",
         "stamp:manual_drop_required:assets/images/stamp.jpg",
       ],
     );
     assert.equal(fs.existsSync(path.join(imagesDir, "logo.svg")), false, "PNG bytes must not land in a .svg");
     assert.deepEqual(fs.readFileSync(path.join(imagesDir, "mark.svg")), Buffer.from("<svg/>"));
+    for (const name of ["brochure", "seal", "seal.png"]) {
+      assert.equal(fs.existsSync(path.join(imagesDir, name)), false, `non-image bytes must not be staged as ${name}`);
+    }
     assert.ok(logs.some((m) => /image "folder": manual_drop_required - assets\/images\/folder\.png is not a regular file/.test(m)));
     assert.ok(logs.some((m) => /image "stamp": manual_drop_required - assets\/images\/Stamp\.JPG differs only in case; rename it to assets\/images\/stamp\.jpg/.test(m)));
   } finally {

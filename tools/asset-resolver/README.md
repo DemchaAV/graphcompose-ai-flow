@@ -274,11 +274,13 @@ resolver creates `<revision>/assets/images/` and checks each entry:
   `.svg` or `.webp`. Names are matched exactly, case included; a file that
   differs only in case (`Logo.png` for `logo.png`) is reported and never
   overwritten.
-- Otherwise it copies the first of `path`, `file`, `source` that names a file of
-  the destination's type (`.jpg` and `.jpeg` are one type) inside the revision
+- Otherwise it copies the first of `path`, `file`, `source` that names an image
+  of the destination's type (`.jpg` and `.jpeg` are one type; a destination
+  without an extension takes any of the five and keeps it) inside the revision
   directory, or its project root when the revision lives under
   `<project>/revisions/<id>`. The copy is atomic; escaping symlinks and
-  junctions are refused, and a dangling link counts as missing.
+  junctions are refused, and a dangling link or a loop of links counts as
+  missing.
 - Otherwise it logs `manual_drop_required` with the expected destination.
 
 `file` and `path` are locations: path traversal, backslashes, absolute paths
