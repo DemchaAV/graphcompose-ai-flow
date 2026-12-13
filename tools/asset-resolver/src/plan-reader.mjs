@@ -353,6 +353,20 @@ function safeExtension(relPath) {
   return ext && SAFE_FORMAT_EXT_RE.test(ext) ? ext : null;
 }
 
+/**
+ * The name's extension when it is a known image extension, else null. Image
+ * tokens such as `header.portrait` carry a dot that is not an extension.
+ */
+function imageExtension(name) {
+  const ext = path.posix.extname(name).slice(1).toLowerCase();
+  return IMAGE_EXTENSIONS.includes(ext) ? ext : null;
+}
+
+function stemOf(name) {
+  const ext = path.posix.extname(name);
+  return ext ? name.slice(0, -ext.length) : name;
+}
+
 function isSafeToken(value) {
   try {
     validateSafeToken(value);
@@ -379,6 +393,8 @@ function isSafeToken(value) {
 export function planImageEntries(images) {
   const seenImageIds = new Set();
   const seenDestFiles = new Set();
+  const seenStems = new Set();
+  const seenBareNames = new Set();
   const plans = [];
   for (let index = 0; index < images.length; index += 1) {
     const image = images[index];
@@ -426,36 +442,53 @@ export function planImageEntries(images) {
     }
 
     let fileName;
+    let hasExtension;
     if (typeof image.file === "string") {
       fileName = path.posix.basename(image.file);
+      hasExtension = safeExtension(fileName) !== null;
     } else if (identifier !== null) {
-      const ext = path.posix.extname(identifier)
+      const derived = imageExtension(identifier)
         ? null
         : (safeExtension(image.path ?? "") ?? (source ? safeExtension(source) : null)
           ?? (typeof image.format === "string" && SAFE_FORMAT_EXT_RE.test(image.format.trim())
             ? image.format.trim().toLowerCase()
             : null));
-      fileName = validateSafeToken(ext ? `${identifier}.${ext}` : identifier, `${imageLabel} filename`);
+      fileName = validateSafeToken(derived ? `${identifier}.${derived}` : identifier, `${imageLabel} filename`);
+      hasExtension = imageExtension(identifier) !== null || derived !== null;
     } else if (typeof image.path === "string") {
       fileName = validateSafeToken(path.posix.basename(image.path), `${imageLabel} filename`);
+      hasExtension = safeExtension(fileName) !== null;
     } else if (source && isSafeToken(path.posix.basename(source))) {
       fileName = path.posix.basename(source);
+      hasExtension = safeExtension(fileName) !== null;
     } else {
       fileName = `image-${index + 1}`;
+      hasExtension = false;
     }
 
+    // An entry without an extension also answers to <name>.png etc., so it
+    // collides with any other entry whose name has that stem.
     const foldedDest = fileName.toLowerCase();
-    if (seenDestFiles.has(foldedDest)) {
+    const foldedStem = hasExtension ? stemOf(fileName).toLowerCase() : foldedDest;
+    if (
+      seenDestFiles.has(foldedDest)
+      || (hasExtension ? seenBareNames.has(foldedStem) : seenStems.has(foldedStem))
+    ) {
       throw new Error(`duplicate image destination filename "${fileName}" (entry "${displayId}")`);
     }
     seenDestFiles.add(foldedDest);
+    if (hasExtension) {
+      seenStems.add(foldedStem);
+    } else {
+      seenBareNames.add(foldedDest);
+    }
 
     plans.push({
       entry: image,
       index,
       displayId,
       fileName,
-      hasExtension: safeExtension(fileName) !== null,
+      hasExtension,
       candidates,
     });
   }

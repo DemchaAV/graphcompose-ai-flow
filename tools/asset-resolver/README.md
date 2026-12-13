@@ -266,10 +266,14 @@ resolver creates `<revision>/assets/images/` and checks each entry:
 
 - The destination name is the basename of `file`, else the entry's `token` /
   `id` / `name` (with the extension of `path`, `source` or `format` when it has
-  none), else the basename of `path`. Names are matched exactly, case included.
+  no `.png`/`.jpg`/`.jpeg`/`.svg`/`.webp` of its own, so `header.portrait`
+  becomes `header.portrait.png`), else the basename of `path`. Two entries that
+  would land on one file fail the request.
 - If that file already exists in `<revision>/assets/images/`, it logs `ok`. An
   entry whose name has no extension also accepts `<name>.png`, `.jpg`, `.jpeg`,
-  `.svg` or `.webp`.
+  `.svg` or `.webp`. Names are matched exactly, case included; a file that
+  differs only in case (`Logo.png` for `logo.png`) is reported and never
+  overwritten.
 - Otherwise, if `path`, `file` or `source` names a file inside the revision
   directory (or its project root when the revision lives under
   `<project>/revisions/<id>`), it copies the file atomically into

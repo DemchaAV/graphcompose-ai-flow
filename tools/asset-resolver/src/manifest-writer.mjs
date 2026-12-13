@@ -29,7 +29,9 @@ export const DEFAULT_SCHEMA_VALIDATOR_DIR = path.join(DEFAULT_REPO_ROOT, "tools"
 export const DEFAULT_MANIFEST_SCHEMA_PATH = path.join(DEFAULT_REPO_ROOT, "schemas", "assets-manifest.schema.json");
 
 export const TRANSIENT_RENAME_CODES = new Set(["EPERM", "EACCES", "EBUSY", "ENOTEMPTY"]);
-export const DEFAULT_RENAME_RETRY_DELAYS_MS = [10, 25, 50, 100, 250, 500];
+// About 4.9 s in all, the ladder scripts/lib/atomic-write.mjs uses: long enough
+// to outlast a reader (check-analysis, an editor, an indexer) holding the file.
+export const DEFAULT_RENAME_RETRY_DELAYS_MS = [5, 15, 40, 100, 250, 500, 1000, 1500, 1500];
 
 function defaultSleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -161,6 +163,21 @@ export async function loadManifestValidator(options = {}) {
 }
 
 /**
+ * Run `validate` on `doc` and throw the schema errors when it is refused.
+ *
+ * @param {(doc: unknown) => ({ valid: boolean, errors: string|null } | Promise<{ valid: boolean, errors: string|null }>)} validate
+ * @param {unknown} doc
+ * @param {string} [suffix] appended to the error message
+ */
+export async function assertManifestValid(validate, doc, suffix = "") {
+  const verdict = await validate(doc);
+  if (!verdict || verdict.valid !== true) {
+    const detail = verdict?.errors ? String(verdict.errors) : "unknown schema validation failure";
+    throw new Error(`assets-manifest.json failed schema validation: ${detail}${suffix}`);
+  }
+}
+
+/**
  * Atomically write and AJV-validate `assets-manifest.json`.
  *
  * Stages formatted JSON to a unique sibling temp file, reads and parses the
@@ -226,11 +243,7 @@ export async function writeManifestAtomic(manifestPath, manifest, options = {}) 
       throw new Error("staged assets-manifest.json must be a JSON object");
     }
 
-    const verdict = await validate(parsedStaged);
-    if (!verdict || verdict.valid !== true) {
-      const detail = verdict?.errors ? String(verdict.errors) : "unknown schema validation failure";
-      throw new Error(`assets-manifest.json failed schema validation: ${detail}`);
-    }
+    await assertManifestValid(validate, parsedStaged);
 
     await renameWithRetry(tmpPath, targetPath, options);
     renamed = true;

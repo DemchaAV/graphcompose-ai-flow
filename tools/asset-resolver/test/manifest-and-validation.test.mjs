@@ -744,6 +744,7 @@ test("CLI processes images[] (ok, revision-local staged, project-root staged, ma
     fs.writeFileSync(path.join(revisionDir, "assets", "images", "portrait.png"), Buffer.from("DROPPED-PORTRAIT"));
     fs.writeFileSync(path.join(revisionDir, "assets", "images", "Badge.png"), Buffer.from("WRONG-CASE"));
     fs.writeFileSync(path.join(revisionDir, "raw", "brand.svg"), revSourceBytes);
+    fs.writeFileSync(path.join(revisionDir, "raw", "badge.png"), Buffer.from("RAW-BADGE"));
     fs.writeFileSync(path.join(projectRoot, "reference", "headshot.jpg"), projSourceBytes);
 
     fs.writeFileSync(
@@ -758,7 +759,7 @@ test("CLI processes images[] (ok, revision-local staged, project-root staged, ma
           { id: "signature", file: "assets/images/signature.png" },
           { id: "portrait", source: "user-supplied" },
           { token: "photo", source: "https://images.example.com/photo-1.jpg" },
-          { id: "badge", file: "assets/images/badge.png" },
+          { id: "badge", file: "assets/images/badge.png", source: "raw/badge.png" },
         ],
       }),
     );
@@ -802,7 +803,11 @@ test("CLI processes images[] (ok, revision-local staged, project-root staged, ma
     assert.match(output, /image "portrait": ok -> assets\/images\/portrait\.png/);
     assert.match(output, /image "photo": manual_drop_required - place artwork at assets\/images\/photo\.\{png,jpg,jpeg,svg,webp\}/);
     // Exact-case match on every platform: Badge.png does not satisfy badge.png.
-    assert.match(output, /image "badge": manual_drop_required - place artwork at assets\/images\/badge\.png/);
+    // Badge.png differs only in case: it is neither taken as badge.png nor
+    // overwritten by staging raw/badge.png (the same file on Windows/macOS).
+    assert.match(output, /image "badge": manual_drop_required - assets\/images\/Badge\.png differs only in case; rename it to assets\/images\/badge\.png/);
+    assert.ok(fs.readdirSync(path.join(revisionDir, "assets", "images")).includes("Badge.png"));
+    assert.deepEqual(fs.readFileSync(path.join(revisionDir, "assets", "images", "Badge.png")), Buffer.from("WRONG-CASE"));
 
     // Verify manifest is strictly schema-compliant and has NO top-level `images` key
     const manifest = JSON.parse(fs.readFileSync(path.join(revisionDir, "assets-manifest.json"), "utf8"));
@@ -1005,6 +1010,94 @@ test("runCli refuses a junctioned assets directory before creating anything in i
       /fonts output directory .*outside allowed directory/,
     );
     assert.equal(fs.existsSync(path.join(fontsRev, "assets-manifest.json")), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("images[] names: dotted tokens, stem collisions, and provenance that is not a file", async () => {
+  // A dot inside a token is not an extension unless it is an image extension.
+  const [bare, withPath, explicit] = planImageEntries([
+    { token: "header.portrait" },
+    { token: "photo.portrait", path: "in/portrait.png" },
+    { token: "logo.svg" },
+  ]);
+  assert.equal(bare.fileName, "header.portrait");
+  assert.equal(bare.hasExtension, false);
+  assert.equal(withPath.fileName, "photo.portrait.png");
+  assert.equal(withPath.hasExtension, true);
+  assert.equal(explicit.fileName, "logo.svg");
+  assert.equal(explicit.hasExtension, true);
+
+  // "logo" also answers to logo.png, so it collides with an entry named logo.png.
+  assert.throws(
+    () => planImageEntries([{ id: "logo" }, { file: "assets/images/logo.png" }]),
+    /duplicate image destination filename "logo\.png"/,
+  );
+  assert.throws(
+    () => planImageEntries([{ file: "assets/images/Logo.PNG" }, { id: "logo" }]),
+    /duplicate image destination filename "logo"/,
+  );
+  // Two real extensions of one stem are two files.
+  assert.equal(planImageEntries([{ token: "map.png" }, { token: "map.svg" }]).length, 2);
+
+  const root = makeTempDir("gc-img-names-");
+  try {
+    const revisionDir = path.join(root, "revision-001");
+    const imagesDir = path.join(revisionDir, "assets", "images");
+    fs.mkdirSync(imagesDir, { recursive: true });
+    fs.writeFileSync(path.join(imagesDir, "header.portrait.png"), Buffer.from("PORTRAIT"));
+    const logs = [];
+    const results = await resolveImages(
+      [
+        { token: "header.portrait" },
+        // Provenance that cannot be a file on this system: a "directory" under a
+        // file name, and a segment longer than any file system allows.
+        { id: "crop", source: "header.portrait.png/crop-top-right" },
+        { id: "long", source: `refs/${"x".repeat(300)}.png` },
+      ],
+      revisionDir,
+      imagesDir,
+      (m) => logs.push(m),
+    );
+    assert.deepEqual(results.map((r) => r.status), ["ok", "manual_drop_required", "manual_drop_required"]);
+    assert.match(logs[0], /image "header\.portrait": ok -> assets\/images\/header\.portrait\.png/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("runCli refuses a junctioned assets/images before any icon lookup", async () => {
+  const root = makeTempDir("gc-cli-images-junction-");
+  try {
+    const outsideDir = path.join(root, "outside");
+    const revisionDir = path.join(root, "revision-001");
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.mkdirSync(path.join(revisionDir, "assets"), { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(revisionDir, "assets", "images"), process.platform === "win32" ? "junction" : "dir");
+    fs.writeFileSync(
+      path.join(revisionDir, "asset-request.json"),
+      JSON.stringify({
+        icons: [{ token: "phone", iconSet: "mdi:phone-outline" }],
+        fonts: [],
+        images: [{ id: "logo" }],
+      }),
+    );
+    let pickCalls = 0;
+    await assert.rejects(
+      () => runCli(["--revision", revisionDir], {
+        log: () => {},
+        validateManifest: strictStructuralValidator,
+        pickIcon: async () => {
+          pickCalls += 1;
+          return { prefix: "mdi", name: "phone-outline", source: "explicit" };
+        },
+        downloadIconSvg: async () => Buffer.from("<svg/>"),
+      }),
+      /images output directory .*outside allowed directory/,
+    );
+    assert.equal(pickCalls, 0);
+    assert.deepEqual(fs.readdirSync(outsideDir), []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -36,7 +36,12 @@ import { cachedDownloadIconSvg } from "./icon-cache.mjs";
 import { checkSvgCompatibility } from "./svg-compat.mjs";
 import { loadBundledGoogleFamilies, resolveFontRole } from "./google-fonts.mjs";
 import { visualSelectIcon } from "./playwright-fallback.mjs";
-import { loadManifestValidator, writeFileAtomic, writeManifestAtomic } from "./manifest-writer.mjs";
+import {
+  assertManifestValid,
+  loadManifestValidator,
+  writeFileAtomic,
+  writeManifestAtomic,
+} from "./manifest-writer.mjs";
 
 const SCRIPT = fileURLToPath(import.meta.url);
 const KNOWN_FLAGS = new Set(["revision", "request", "version", "skill-pack", "playwright"]);
@@ -76,7 +81,6 @@ export async function runCli(argv, deps = {}) {
     : path.join(revisionDir, "asset-request.json");
 
   const log = deps.log ?? ((message) => process.stdout.write(`[asset-resolver] ${message}\n`));
-  const writeManifest = deps.writeManifest ?? writeManifestAtomic;
 
   log(`reading request: ${requestPath}`);
   const request = await readAssetRequest(requestPath);
@@ -85,13 +89,10 @@ export async function runCli(argv, deps = {}) {
 
   // Fail closed before mutating revision directories or hitting Iconify HTTP if
   // the shared AJV validator is missing or unusable.
-  const injectedValidator = deps.validateManifest ?? deps.manifestOptions?.validateManifest;
-  const resolvedValidator = deps.writeManifest !== undefined
-    ? injectedValidator
-    : (injectedValidator ?? (await loadManifestValidator(deps.manifestOptions)));
-  const manifestOptions = resolvedValidator !== undefined
-    ? { ...(deps.manifestOptions ?? {}), validateManifest: resolvedValidator }
-    : (deps.manifestOptions ?? {});
+  const resolvedValidator = deps.validateManifest
+    ?? deps.manifestOptions?.validateManifest
+    ?? (await loadManifestValidator(deps.manifestOptions));
+  const manifestOptions = { ...(deps.manifestOptions ?? {}), validateManifest: resolvedValidator };
 
   const assetsDir = path.join(revisionDir, "assets");
   const iconsDir = path.join(assetsDir, "icons");
@@ -100,6 +101,9 @@ export async function runCli(argv, deps = {}) {
   await fs.mkdir(revisionDir, { recursive: true });
   await ensureContainedDir(iconsDir, revisionDir, "icons output directory");
   await ensureContainedDir(fontsDir, revisionDir, "fonts output directory");
+  if (request.images.length > 0) {
+    await ensureContainedDir(imagesDir, revisionDir, "images output directory");
+  }
 
   const fontOptions = {
     revisionDir,
@@ -131,22 +135,18 @@ export async function runCli(argv, deps = {}) {
 
   // Check the manifest before any icon or image file is replaced, so a request
   // the manifest schema refuses leaves the revision's assets as they were.
-  if (resolvedValidator !== undefined) {
-    const verdict = await resolvedValidator(JSON.parse(JSON.stringify(manifest)));
-    if (!verdict || verdict.valid !== true) {
-      const detail = verdict?.errors ? String(verdict.errors) : "unknown schema validation failure";
-      throw new Error(`assets-manifest.json failed schema validation: ${detail}; no asset files were changed`);
-    }
-  }
-  for (const { filePath, bytes } of iconWrites) {
-    await writeFileAtomic(filePath, bytes);
-  }
+  await assertManifestValid(resolvedValidator, JSON.parse(JSON.stringify(manifest)), "; no asset files were changed");
+  // Images before icons: staged images are not in the manifest, so a failure
+  // while staging them leaves the icons and the manifest consistent.
   const imageResults = request.images.length > 0
     ? await resolveImages(request.images, revisionDir, imagesDir, log)
     : [];
+  for (const { filePath, bytes } of iconWrites) {
+    await writeFileAtomic(filePath, bytes);
+  }
 
   const manifestPath = path.join(revisionDir, "assets-manifest.json");
-  await writeManifest(manifestPath, manifest, manifestOptions);
+  await writeManifestAtomic(manifestPath, manifest, manifestOptions);
   log(`manifest written: ${manifestPath}`);
 
   // An icon can pass the compatibility check and still lose part of itself: the
@@ -329,7 +329,9 @@ async function inspectContainedFile(candidatePath, baseDir, label) {
   try {
     linkStat = await fs.lstat(candidatePath);
   } catch (err) {
-    if (err?.code === "ENOENT") return null;
+    // A provenance-like path ("reference.png/crop", an over-long segment) is
+    // simply not a file here, on every platform.
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR" || err?.code === "ENAMETOOLONG") return null;
     throw err;
   }
 
@@ -373,7 +375,6 @@ export async function resolveImages(imageRequests, revisionDir, imagesDir, log) 
   // Exact names, so a dropped "Logo.png" is not taken for "logo.png" on a
   // case-insensitive file system while Linux would say it is missing.
   const present = new Set(await fs.readdir(imagesDir));
-  const realImagesDir = await fs.realpath(imagesDir);
   const results = [];
 
   for (const plan of plans) {
@@ -409,6 +410,19 @@ export async function resolveImages(imageRequests, revisionDir, imagesDir, log) 
     );
     const relativeDest = `assets/images/${fileName}`;
 
+    // A file whose name differs only in case is the same file on Windows and
+    // default macOS: staging would rename over the user's artwork. Leave it.
+    const foldedAccepted = new Set(acceptedNames.map((name) => name.toLowerCase()));
+    const caseClash = [...present].find((name) => foldedAccepted.has(name.toLowerCase()));
+    if (caseClash !== undefined) {
+      log(
+        `image "${displayId}": manual_drop_required - assets/images/${caseClash} differs only in case; `
+          + `rename it to ${relativeDest}`,
+      );
+      results.push({ id: displayId, status: "manual_drop_required", file: relativeDest });
+      continue;
+    }
+
     let stagedFrom = null;
     for (const relPath of plan.candidates) {
       for (const rootDir of searchRoots) {
@@ -422,15 +436,7 @@ export async function resolveImages(imageRequests, revisionDir, imagesDir, log) 
           rootDir,
           `image "${displayId}" source path`,
         );
-        // The destination folder is never a source: the exact-name check above
-        // already answered for it, and a case-insensitive file system would
-        // otherwise "stage" Logo.png onto logo.png.
-        const relToImages = foundRealPath ? path.relative(realImagesDir, foundRealPath) : "";
-        const insideImagesDir = foundRealPath !== null
-          && relToImages !== ""
-          && !relToImages.startsWith("..")
-          && !path.isAbsolute(relToImages);
-        if (foundRealPath && !insideImagesDir) {
+        if (foundRealPath) {
           const bytes = await fs.readFile(foundRealPath);
           await writeFileAtomic(destPath, bytes);
           stagedFrom = relPath;
